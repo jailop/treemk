@@ -1,10 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
+#include <filesystem>
+#include <fstream>
 #include "treemk/images.hpp"
 #include "treemk/tables.hpp"
 
 using namespace treemk::core;
+namespace fs = std::filesystem;
 
 TEST_CASE("images: full-line image block") {
     auto b = parseImageBlock("![Screenshot of app](assets/pic.png)");
@@ -29,6 +32,34 @@ TEST_CASE("images: resolve is literal-relative only") {
     CHECK_FALSE(resolveImagePath("nope-xyz.png", "/tmp/a.md").has_value());
     CHECK_FALSE(resolveImagePath("https://x/y.png", "/tmp/a.md").has_value());
     CHECK(resolveImagePath("/etc/hostname", "/whatever/x.md").has_value());
+}
+
+TEST_CASE("images: resolve strips GFM title, keeps spaced paths") {
+    // Title form must resolve to the bare path.
+    auto r = resolveImagePath("../../../etc/hostname \"My Title\"",
+                              "/home/user/notes/note.md");
+    REQUIRE(r.has_value());
+    CHECK(*r == "/etc/hostname");
+    auto r2 = resolveImagePath("../../../etc/hostname 'x'",
+                               "/home/user/notes/note.md");
+    REQUIRE(r2.has_value());
+    CHECK(*r2 == "/etc/hostname");
+    // A path that merely contains a space (no quoted title) is preserved:
+    // a real file named "with space.png" must resolve via literal relative.
+    std::error_code ec;
+    fs::path dir = fs::temp_directory_path(ec) / "treemk_img_title_test";
+    fs::create_directories(dir / "a b", ec);
+    fs::path f = dir / "a b" / "with space.png";
+    std::ofstream(f) << "x";
+    auto sp = resolveImagePath("a b/with space.png", (dir / "note.md").string());
+    REQUIRE(sp.has_value());
+    CHECK(*sp == f.string());
+    // Titled version of the same spaced path also resolves.
+    auto tp = resolveImagePath("a b/with space.png \"T\"",
+                               (dir / "note.md").string());
+    REQUIRE(tp.has_value());
+    CHECK(*tp == f.string());
+    fs::remove_all(dir, ec);
 }
 
 TEST_CASE("images: nextImageName increments") {

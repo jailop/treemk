@@ -57,6 +57,27 @@ std::optional<std::string> resolveImagePath(std::string_view pathRaw,
     if (frag != std::string::npos) {
         target.erase(frag);
     }
+    // GFM optional title: ![alt](path "Title") — strip a trailing balanced
+    // quoted/parenthesised token preceded by whitespace, so the literal
+    // path resolves. Handles spaced paths: "a b.png \"T\"".
+    {
+        const std::string t = trim(target);
+        struct Pair { char open; char close; };
+        const Pair pairs[] = {{'"', '"'}, {'\'', '\''}, {'(', ')'}};
+        for (const Pair& pr : pairs) {
+            if (t.empty() || t.back() != pr.close) {
+                continue;
+            }
+            const std::size_t open = t.rfind(pr.open, t.size() - 2);
+            if (open == std::string::npos || open == 0) {
+                continue;
+            }
+            if (t[open - 1] == ' ' || t[open - 1] == '\t') {
+                target = trim(t.substr(0, open - 1));
+                break;
+            }
+        }
+    }
     if (fs::path(target).is_absolute()) {
         std::error_code ec;
         if (fs::exists(target, ec)) {

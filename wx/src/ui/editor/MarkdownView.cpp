@@ -791,12 +791,18 @@ void MarkdownView::relayout() {
             detectDiagrams();
         }
         for (std::size_t i = 0; i < m_lines.size(); ++i) {
+            if (m_lines[i].imageLine && !m_lines[i].imagePath.empty()) {
+                requestImageLoad(m_lines[i].imagePath);
+            }
+        }
+        for (std::size_t i = 0; i < m_lines.size(); ++i) {
             if (m_lines[i].diagram >= 0 &&
                 m_lines[i].diagram <
                     static_cast<int>(m_diagrams.size())) {
                 requestPrerender(m_diagrams[m_lines[i].diagram]);
             }
         }
+        reserveBlockHeights();
         m_lineHashes = std::move(newHashes);
         return;
     }
@@ -828,6 +834,11 @@ void MarkdownView::relayout() {
             requestPrerender(m_diagrams[m_lines[i].diagram]);
         }
     }
+    reserveBlockHeights();
+    m_lineHashes = std::move(newHashes);
+}
+
+void MarkdownView::reserveBlockHeights() {
     // Image lines: reserve display height (loaded bitmap or placeholder).
     for (std::size_t i = 0; i < m_lines.size(); ++i) {
         if (m_lines[i].imageLine && !m_sourceMode) {
@@ -861,7 +872,6 @@ void MarkdownView::relayout() {
             m_lines[i].height = h + 6;
         }
     }
-    m_lineHashes = std::move(newHashes);
 }
 
 int MarkdownView::viewportHeight() const {
@@ -2513,7 +2523,12 @@ void MarkdownView::pollImages(wxTimerEvent&) {
         m_imageBag->failed.clear();
     }
     if (got) {
-        relayout();  // heights change now that bitmaps are known
+        relayout();  // re-detect/re-reserve if content changed
+        // Content hashes may be unchanged (bitmap just arrived): recompute
+        // block heights directly so lines grow from placeholder to image.
+        reserveBlockHeights();
+        clampScroll();
+        syncScrollBar();
         Refresh();
     } else if (m_pendingImages.empty()) {
         m_imagePollTimer.Stop();

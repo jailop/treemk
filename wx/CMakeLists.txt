@@ -46,7 +46,7 @@ add_executable(treemk
   src/ui/editor/MarkdownView.cpp
   src/ui/theme/ThemeTokens.cpp
 )
-target_include_directories(treemk PRIVATE src)
+target_include_directories(treemk PRIVATE src include)
 target_compile_definitions(treemk PRIVATE
   TREEMK_VERSION="${PROJECT_VERSION}"
   TREEMK_PRERENDER_DIR="${CMAKE_SOURCE_DIR}/tools/prerender"

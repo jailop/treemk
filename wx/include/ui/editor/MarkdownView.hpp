@@ -40,7 +40,18 @@ public:
     const std::string& text() const { return m_buffer.text(); }
     bool saveFile(const wxString& path);
     const wxString& filePath() const { return m_path; }
-    void setFilePath(const wxString& path) { m_path = path; }
+    void setFilePath(const wxString& path) {
+        if (path == m_path) {
+            return;
+        }
+        m_path = path;
+        // Relative image paths were resolved against the old (possibly
+        // empty) document path during the last layout; re-run it so
+        // image blocks resolve against this file now that it is known.
+        m_lineHashes.clear();
+        relayout();
+        Refresh();
+    }
     bool isModified() const {
         return m_modified || m_buffer.revision() != m_savedRevision;
     }
@@ -140,6 +151,7 @@ private:
     };
 
     void relayout();
+    void reserveBlockHeights();
     bool wrapNeedsFull(const std::vector<std::uint64_t>& oldHashes,
                        const std::vector<std::uint64_t>& newHashes,
                        std::vector<std::size_t>& changed) const;
