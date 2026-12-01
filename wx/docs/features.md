@@ -35,9 +35,9 @@ vs. the old app. Spiral tags note where each lands.
 - [ ] drag & drop file → editor link (S4)
 
 ## Content rendering (inside the editor widget)
-- [~] headings / inline code / blockquote bars / rules drawn (S3);
-      emphasis styling via styledSpans API (paint integration pending); table
-      text styling (S4)
+- [x] headings / inline code / blockquote bars / rules drawn; emphasis
+      + link + marker coloring via styledSpans paint (S3); fade model
+      (markers hidden away from caret, Ctrl+Shift+M source mode) (S3)
 - [x] task checkboxes: drawn, click + Ctrl+Space toggle, states ` ` `x` `X` `.`
       with parent derivation (`specs/tasks.md`) (S3)
 - [ ] inline images: async load, placeholder, width clamp, click → viewer (S4)

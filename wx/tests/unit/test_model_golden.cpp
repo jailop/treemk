@@ -37,11 +37,13 @@ std::string render(const std::string& path) {
     }
     std::size_t pos = 0, lineNo = 0;
     while (pos <= text->size()) {
-        std::size_t nl = text->find('\n', pos);
-        std::string_view line =
-            text->substr(pos, nl == std::string::npos
-                                ? std::string_view::npos
-                                : nl - pos);
+        const std::size_t nl = text->find('\n', pos);
+        // NOTE: must own the substring — a string_view into substr()'s
+        // temporary dangles (this exact bug garbled the first goldens).
+        const std::string line =
+            text->substr(pos,
+                         nl == std::string::npos ? std::string::npos
+                                                 : nl - pos);
         out << "== line " << lineNo << " ==" << std::endl;
         for (const auto& sp : styledSpans(line)) {
             out << "span kind=" << static_cast<int>(sp.kind)
@@ -53,6 +55,12 @@ std::string render(const std::string& path) {
                 << lk.target << " at " << lk.start << ".."
                 << (lk.start + lk.length) << "\n";
         }
+        out << "== tasks " << lineNo << " ==";
+        if (isTaskItem(line)) {
+            const TaskItemInfo t = parseTaskItem(line);
+            out << " task state='" << t.state << "' content=" << t.content;
+        }
+        out << std::endl;
         ++lineNo;
         if (nl == std::string::npos) {
             break;
