@@ -61,3 +61,33 @@ add_test(NAME TablesImages COMMAND test_tables_images)
 add_executable(test_prerender unit/test_prerender.cpp)
 target_link_libraries(test_prerender PRIVATE treemk_core doctest_with_main)
 add_test(NAME Prerender COMMAND test_prerender)
+
+add_executable(test_ai unit/test_ai.cpp)
+target_link_libraries(test_ai PRIVATE treemk_core doctest_with_main)
+add_test(NAME AI COMMAND test_ai)
+
+add_executable(test_backlinks unit/test_backlinks.cpp)
+target_link_libraries(test_backlinks PRIVATE treemk_core doctest_with_main)
+add_test(NAME Backlinks COMMAND test_backlinks)
+
+add_executable(test_predict unit/test_predict.cpp)
+target_link_libraries(test_predict PRIVATE treemk_core doctest_with_main)
+add_test(NAME Predict COMMAND test_predict)
+
+add_executable(test_export unit/test_export.cpp)
+target_link_libraries(test_export PRIVATE treemk_core doctest_with_main)
+add_test(NAME ExportArgs COMMAND test_export)
+
+add_executable(test_export_golden unit/test_export_golden.cpp)
+target_link_libraries(test_export_golden PRIVATE treemk_core doctest_with_main)
+target_compile_definitions(test_export_golden PRIVATE
+  BASELINE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/baselines/export")
+add_test(NAME ExportGolden COMMAND test_export_golden)
+
+add_executable(test_datetime unit/test_datetime.cpp)
+target_link_libraries(test_datetime PRIVATE treemk_core doctest_with_main)
+add_test(NAME DateTime COMMAND test_datetime)
+
+add_executable(test_importqt unit/test_importqt.cpp)
+target_link_libraries(test_importqt PRIVATE treemk_core doctest_with_main)
+add_test(NAME ImportQt COMMAND test_importqt)

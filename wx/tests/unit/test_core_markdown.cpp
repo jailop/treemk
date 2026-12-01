@@ -212,3 +212,16 @@ TEST_CASE("markdown: latexSpans") {
     // two inline spans
     CHECK(latexSpans("$a$ and $b$").size() == 2);
 }
+
+#include "treemk/html.hpp"
+
+TEST_CASE("html: md4c conversion incl. app extensions") {
+    std::string h = treemk::core::markdownToHtml(
+        "# T\n\n**b** and [l](x.md) and [[w]]\n\n- [x] t\n");
+    CHECK(h.find("<h1") != std::string::npos);
+    CHECK(h.find("<strong>b</strong>") != std::string::npos);
+    CHECK(h.find("<a href=\"x.md\">l</a>") != std::string::npos);
+    // task checkbox rendered as input element (md4c tasklist ext)
+    const bool taskChecked = h.find("checked") != std::string::npos;
+    CHECK(taskChecked);
+}

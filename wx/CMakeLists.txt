@@ -35,17 +35,32 @@ add_executable(treemk
   src/ui/window/MainWindow.cpp
   src/ui/tree/FileTreePanel.cpp
   src/ui/panels/OutlinePanel.cpp
+  src/ui/panels/BacklinksPanel.cpp
   src/ui/dialogs/SettingsDialog.cpp
+  src/ui/dialogs/FormulaDialog.cpp
+  src/ui/dialogs/AiDialog.cpp
+  src/ui/dialogs/HelpDialog.cpp
+  src/ui/dialogs/ShortcutsDialog.cpp
+  src/ui/net/HttpClient.cpp
+  src/ui/net/Proc.cpp
   src/ui/editor/MarkdownView.cpp
   src/ui/theme/ThemeTokens.cpp
 )
 target_include_directories(treemk PRIVATE src)
 target_compile_definitions(treemk PRIVATE
   TREEMK_VERSION="${PROJECT_VERSION}"
-  TREEMK_PRERENDER_DIR="${CMAKE_SOURCE_DIR}/tools/prerender")
+  TREEMK_PRERENDER_DIR="${CMAKE_SOURCE_DIR}/tools/prerender"
+  TREEMK_HELP_DIR="${CMAKE_SOURCE_DIR}/docs/help")
 target_link_libraries(treemk PRIVATE treemk_core treemk_editor_model ${wxWidgets_LIBRARIES})
 
 if(TREEMK_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
 endif()
+
+# Simple local install (no packaging pipeline by design):
+#   cmake --install build --prefix ~/.local
+install(TARGETS treemk RUNTIME DESTINATION bin)
+install(DIRECTORY docs/help DESTINATION share/treemk/docs)
+install(DIRECTORY tools/prerender DESTINATION share/treemk/tools
+        PATTERN node_modules EXCLUDE)

@@ -144,4 +144,13 @@ bool isEmptyBullet(std::string_view line);  // "- " with nothing after
 // Leading indent in columns: ' ' = 1, '\t' = 4 (keys.md §3, tasks.md §4).
 int indentColumns(std::string_view line);
 
+// Word/char counts for the status bar (keys.md §10 / S7.5). Words = maximal
+// runs of non-whitespace, excluding pure-punctuation runs.
+struct DocCounts {
+    int words = 0;
+    int chars = 0;   // UTF-8 code points
+    int lines = 0;
+};
+DocCounts countDocument(std::string_view text);
+
 }  // namespace treemk::core

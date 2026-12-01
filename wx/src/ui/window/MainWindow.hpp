@@ -6,7 +6,11 @@
 #include <wx/timer.h>
 #include <wx/wx.h>
 
+#include <map>
+#include <memory>
 #include <unordered_map>
+
+#include "treemk/backlinks.hpp"
 
 #include "treemk/history.hpp"
 
@@ -20,6 +24,7 @@ namespace treemk::ui {
 
 class FileTreePanel;
 class OutlinePanel;
+class BacklinksPanel;
 
 // S1 main window: AUI notebook of MarkdownView tabs, open/save/recent files,
 // session restore, external-change prompt, find bar.
@@ -70,6 +75,17 @@ private:
     void onOutlineJump(wxCommandEvent& event);
     void onToggleOutline(wxCommandEvent&);
     void onThemeChoice(wxCommandEvent&);
+    void trainWorkspace();
+    void buildBacklinkIndex();
+    void refreshBacklinks();
+    void onBacklinkActivate(wxCommandEvent&);
+    void onExportHtml(wxCommandEvent&);
+    void onExportPdf(wxCommandEvent&);
+    void onExportDocx(wxCommandEvent&);
+    void onExportTxt(wxCommandEvent&);
+    void startExport(const wxString& outExt, int kind);
+    bool mermaidFilterAvailable();
+    std::shared_ptr<bool> m_exportingFlag = std::make_shared<bool>(false);
     void onSettings(wxCommandEvent&);
     void onSearchWorkspace(wxCommandEvent&);
 
@@ -86,6 +102,9 @@ private:
     wxAuiNotebook* m_notebook = nullptr;
     FileTreePanel* m_tree = nullptr;
     OutlinePanel* m_outline = nullptr;
+    BacklinksPanel* m_backlinks = nullptr;
+    wxNotebook* m_side = nullptr;
+    treemk::core::backlinks::BacklinkIndex m_backlinkIndex;
     wxFileHistory m_history;
     std::unordered_map<wxWindowID, long long> m_externalMTime;
     std::unordered_map<wxWindowID, treemk::core::history::NavigationHistory>
@@ -94,6 +113,8 @@ private:
     wxTimer m_pollTimer;
     bool m_quitting = false;
     bool m_navigating = false;
+    bool m_exporting = false;  // guarded via shared_ptr in async callbacks
+    int m_mermaidFilter = -1;  // -1 unknown, 0 no, 1 yes
     wxString m_lastFind;
     wxPanel* m_findBar = nullptr;
     wxTextCtrl* m_findEdit = nullptr;

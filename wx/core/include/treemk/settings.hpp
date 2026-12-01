@@ -31,6 +31,11 @@ inline constexpr std::string_view highlightCurrentLine =
     "editor/highlightCurrentLine";
 inline constexpr bool defHighlightCurrentLine = true;
 
+inline constexpr std::string_view lastDateFormat = "editor/lastDateFormat";
+inline constexpr std::string_view defLastDateFormat = "yyyy-MM-dd";
+inline constexpr std::string_view lastTimeFormat = "editor/lastTimeFormat";
+inline constexpr std::string_view defLastTimeFormat = "HH:mm";
+
 // workspace / navigation (S2+)
 inline constexpr std::string_view linkSearchDepth = "workspace/linkSearchDepth";
 inline constexpr int defLinkSearchDepth = 2;
@@ -40,6 +45,32 @@ inline constexpr std::string_view restoreSession = "general/restoreSession";
 inline constexpr bool defRestoreSession = true;
 inline constexpr std::string_view confirmDelete = "general/confirmDelete";
 inline constexpr bool defConfirmDelete = true;
+
+// ai (per baselines/settings/keys.md)
+inline constexpr std::string_view aiEnabled = "ai/enabled";
+inline constexpr bool defAiEnabled = false;
+inline constexpr std::string_view aiProvider = "ai/provider";
+inline constexpr std::string_view defAiProvider = "ollama";
+inline constexpr std::string_view aiOllamaEndpoint = "ai/ollama/endpoint";
+inline constexpr std::string_view defAiOllamaEndpoint =
+    "http://localhost:11434";
+inline constexpr std::string_view aiOllamaModel = "ai/ollama/model";
+inline constexpr std::string_view defAiOllamaModel = "llama3.2";
+inline constexpr std::string_view aiOllamaTimeout = "ai/ollama/timeout";
+inline constexpr int defAiOllamaTimeout = 60;
+inline constexpr std::string_view aiOpenaiEndpoint = "ai/openai/endpoint";
+inline constexpr std::string_view defAiOpenaiEndpoint =
+    "https://api.openai.com/v1";
+inline constexpr std::string_view aiOpenaiModel = "ai/openai/model";
+inline constexpr std::string_view defAiOpenaiModel = "gpt-4o-mini";
+inline constexpr std::string_view aiOpenaiApiKey = "ai/openai/apikey";
+inline constexpr std::string_view aiOpenaiTimeout = "ai/openai/timeout";
+inline constexpr int defAiOpenaiTimeout = 30;
+
+// editor (cont.)
+inline constexpr std::string_view enableWordPrediction =
+    "editor/enableWordPrediction";
+inline constexpr bool defEnableWordPrediction = true;
 
 // session state (window-level, our own namespace; same names as inventory)
 inline constexpr std::string_view sessionOpenFiles = "session/openFiles";

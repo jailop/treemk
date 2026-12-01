@@ -13,8 +13,17 @@
 
 #include "app/AppContext.hpp"
 #include "ui/tree/FileTreePanel.hpp"
+#include "treemk/datetime.hpp"
+#include "ui/net/Proc.hpp"
 #include "ui/panels/OutlinePanel.hpp"
+#include "ui/panels/BacklinksPanel.hpp"
+#include "treemk/markdown.hpp"
+#include "ui/dialogs/AiDialog.hpp"
+#include "ui/dialogs/FormulaDialog.hpp"
+#include "ui/dialogs/HelpDialog.hpp"
+#include "ui/dialogs/ShortcutsDialog.hpp"
 #include "ui/dialogs/SettingsDialog.hpp"
+#include "treemk/export.hpp"
 #include "treemk/prerender.hpp"
 #include "treemk/settings.hpp"
 #include "treemk/fileutils.hpp"
@@ -72,9 +81,15 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     edit->AppendSeparator();
     edit->Append(wxID_FIND + 10, "Search in Workspace...\tCtrl-Shift-H");
     edit->Append(wxID_PREFERENCES + 10, "Settings...\tCtrl-Comma");
+    wxMenu* insert = new wxMenu();
+    insert->Append(wxID_PREFERENCES + 11, "Formula / Diagram...\tCtrl-M");
+    insert->Append(wxID_PREFERENCES + 13, "Date\tCtrl-D");
+    insert->Append(wxID_PREFERENCES + 14, "Time\tCtrl-T");
+    insert->Append(wxID_PREFERENCES + 15, "Word Count");
+    bar->Append(insert, "&Insert");
     bar->Append(edit, "&Edit");
     wxMenu* view = new wxMenu();
-    view->Append(wxID_PREFERENCES + 2, "&Outline Panel");
+    view->Append(wxID_PREFERENCES + 2, "&Side Panel\tF9");
     wxMenu* theme = new wxMenu();
     theme->AppendRadioItem(wxID_PREFERENCES + 3, "Theme: System");
     theme->AppendRadioItem(wxID_PREFERENCES + 4, "Theme: Light");
@@ -82,7 +97,18 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     theme->AppendRadioItem(wxID_PREFERENCES + 6, "Theme: Sepia");
     view->AppendSubMenu(theme, "Appearance");
     bar->Append(view, "&View");
+    wxMenu* exportM = new wxMenu();
+    exportM->Append(wxID_SAVE + 1, "Export H&TML...");
+    exportM->Append(wxID_SAVE + 2, "Export &PDF...");
+    exportM->Append(wxID_SAVE + 3, "Export &Word (docx)...");
+    exportM->Append(wxID_SAVE + 4, "Export &Text...");
+    bar->Append(exportM, "E&xport");
+    wxMenu* tools = new wxMenu();
+    tools->Append(wxID_PREFERENCES + 12, "AI Assistant...\tCtrl-Shift-A");
+    bar->Append(tools, "&Tools");
     wxMenu* help = new wxMenu();
+    help->Append(wxID_HELP, "&Help\tF1");
+    help->Append(wxID_PREFERENCES + 16, "Keyboard Shortcuts...");
     help->Append(wxID_ABOUT, "&About");
     bar->Append(help, "&Help");
     SetMenuBar(bar);
@@ -94,22 +120,25 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
             wxAUI_NB_SCROLL_BUTTONS | wxAUI_NB_TAB_EXTERNAL_MOVE);
     g_book = m_notebook;
 
-    m_tree = new FileTreePanel(this, m_ctx);
+    // One docked side panel hosting Workspace / Outline / Backlinks as tabs.
+    m_side = new wxNotebook(this, wxID_ANY);
+    m_tree = new FileTreePanel(m_side, m_ctx);
     m_tree->Bind(TREEMK_EVT_TREE_OPEN, &MainWindow::onTreeOpen, this);
-    m_aui.AddPane(m_notebook, wxAuiPaneInfo().CenterPane());
-    m_outline = new OutlinePanel(this);
+    m_outline = new OutlinePanel(m_side);
     m_outline->Bind(TREEMK_EVT_OUTLINE_JUMP, &MainWindow::onOutlineJump, this);
-    m_aui.AddPane(m_outline, wxAuiPaneInfo()
+    m_backlinks = new BacklinksPanel(m_side);
+    m_backlinks->Bind(wxEVT_COMMAND_MENU_SELECTED,
+                      &MainWindow::onBacklinkActivate, this);
+    m_side->AddPage(m_tree, "Workspace", false);
+    m_side->AddPage(m_outline, "Outline", false);
+    m_side->AddPage(m_backlinks, "Backlinks", false);
+    m_aui.AddPane(m_notebook, wxAuiPaneInfo().CenterPane());
+    m_aui.AddPane(m_side, wxAuiPaneInfo()
                              .Right()
-                             .Caption("Outline")
-                             .BestSize({230, -1})
-                             .MinSize({150, 100})
-                             .Layer(1));
-    m_aui.AddPane(m_tree, wxAuiPaneInfo()
-                             .Left()
-                             .Caption("Workspace")
-                             .BestSize({280, -1})
-                             .MinSize({180, 120})
+                             .Caption("Panels")
+                             .CloseButton()
+                             .BestSize({300, -1})
+                             .MinSize({200, 150})
                              .Layer(1));
     m_aui.Update();
 
@@ -128,9 +157,99 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     Bind(wxEVT_MENU, &MainWindow::onSearchWorkspace, this, wxID_FIND + 10);
     Bind(wxEVT_MENU, &MainWindow::onToggleOutline, this, wxID_PREFERENCES + 2);
     Bind(wxEVT_MENU, &MainWindow::onSettings, this, wxID_PREFERENCES + 10);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             if (MarkdownView* v = active()) {
+                 FormulaDialog dlg(this, v);
+                 dlg.ShowModal();
+             }
+         },
+         wxID_PREFERENCES + 11);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             MarkdownView* v = active();
+             if (!v) {
+                 return;
+             }
+             const bool envAi = wxGetenv("PARVO_API_KEY") != nullptr &&
+                                wxGetenv("PARVO_BASE_URL") != nullptr;
+             if (!m_ctx.settings().get(core::settings::aiEnabled,
+                                       core::settings::defAiEnabled) &&
+                 !envAi) {
+                 wxMessageBox(
+                     "AI is disabled: set ai/enabled = 1 in "
+                     "~/.config/TreeMk/treemk.conf, or export "
+                     "PARVO_API_KEY/PARVO_BASE_URL.",
+                     "AI Assistant");
+                 return;
+             }
+             AiDialog dlg(this, v, m_ctx);
+             dlg.ShowModal();
+         },
+         wxID_PREFERENCES + 12);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             const wxString fmt = m_ctx.settings().get(
+                 std::string(core::settings::lastDateFormat),
+                 core::settings::defLastDateFormat);
+             const wxString out = wxDateTime::Now().Format(
+                 wxString::FromUTF8(core::dt::toStrftime(
+                     std::string(fmt.ToUTF8().data(), fmt.length()))));
+             if (MarkdownView* v = active()) {
+                 v->insertText(out.ToUTF8().data());
+                 v->SetFocus();
+             }
+         },
+         wxID_PREFERENCES + 13);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             const wxString fmt = m_ctx.settings().get(
+                 std::string(core::settings::lastTimeFormat),
+                 core::settings::defLastTimeFormat);
+             const wxString out = wxDateTime::Now().Format(
+                 wxString::FromUTF8(core::dt::toStrftime(
+                     std::string(fmt.ToUTF8().data(), fmt.length()))));
+             if (MarkdownView* v = active()) {
+                 v->insertText(out.ToUTF8().data());
+                 v->SetFocus();
+             }
+         },
+         wxID_PREFERENCES + 14);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             if (MarkdownView* v = active()) {
+                 const auto c = v->counts();
+                 SetStatusText(wxString::Format(
+                                   "%d words, %d chars, %d lines", c.words,
+                                   c.chars, c.lines),
+                               5);
+             }
+         },
+         wxID_PREFERENCES + 15);
+    Bind(wxEVT_MENU, &MainWindow::onExportHtml, this, wxID_SAVE + 1);
+    Bind(wxEVT_MENU, &MainWindow::onExportPdf, this, wxID_SAVE + 2);
+    Bind(wxEVT_MENU, &MainWindow::onExportDocx, this, wxID_SAVE + 3);
+    Bind(wxEVT_MENU, &MainWindow::onExportTxt, this, wxID_SAVE + 4);
     Bind(wxEVT_MENU, &MainWindow::onThemeChoice, this, wxID_PREFERENCES + 3,
          wxID_PREFERENCES + 6);
     Bind(wxEVT_MENU, &MainWindow::onRecent, this, wxID_FILE1, wxID_FILE9);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             const wxString dir = HelpDialog::helpDir();
+             if (dir.empty()) {
+                 SetStatusText("Help docs not found", 3);
+                 return;
+             }
+             HelpDialog dlg(this, dir);
+             dlg.ShowModal();
+         },
+         wxID_HELP);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             ShortcutsDialog dlg(this);
+             dlg.ShowModal();
+         },
+         wxID_PREFERENCES + 16);
     Bind(wxEVT_MENU,
          [this](wxCommandEvent&) {
              wxAboutDialogInfo info;
@@ -172,8 +291,10 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
 
     // Pre-render pipeline locations (S5). Cache under the config dir; tools
     // found via env / baked-in source path / next to the executable.
-    m_prerenderCache =
-        (wxStandardPaths::Get().GetUserConfigDir() + "/TreeMk/prerender");
+    wxString cfgBase = wxGetenv("XDG_CONFIG_HOME")
+                           ? wxString(wxGetenv("XDG_CONFIG_HOME"))
+                           : wxGetHomeDir() + "/.config";
+    m_prerenderCache = cfgBase + "/TreeMk/prerender";
     wxFileName::Mkdir(m_prerenderCache, 0755, wxPATH_MKDIR_FULL);
     if (auto dir = core::prerender::findToolDir(
             wxTheApp ? wxString(wxTheApp->argv[0]).ToUTF8().data()
@@ -186,6 +307,9 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
         std::string_view{});
     if (!lastFolder.empty() && wxFileName::DirExists(lastFolder)) {
         m_tree->setRoot(lastFolder);
+        trainWorkspace();
+        buildBacklinkIndex();
+        refreshBacklinks();
     }
     rebuildRecentFoldersMenu();
     restoreSession();
@@ -230,6 +354,12 @@ void MainWindow::markDirty(MarkdownView* view) {
     updateTitle();
     if (view == active()) {
         refreshOutline();
+    }
+    // Word-prediction corpus: current doc on every edit is cheap for typical
+    // notes; the workspace corpus trains on folder open (see trainWorkspace).
+    if (m_ctx.settings().get(core::settings::enableWordPrediction,
+                             core::settings::defEnableWordPrediction)) {
+        m_ctx.predictor().train(view->text());
     }
 }
 
@@ -457,6 +587,9 @@ void MainWindow::applyOptions(MarkdownView* view) {
                             core::settings::defAutoCloseBrackets));
     const wxString face =
         st.get(core::settings::font, std::string_view{});
+    view->setPredictor(&m_ctx.predictor(),
+                       st.get(core::settings::enableWordPrediction,
+                              core::settings::defEnableWordPrediction));
     const int size = st.get(core::settings::fontSize,
                             core::settings::defFontSize);
     ThemeTokens t = themeTokens();
@@ -468,11 +601,11 @@ void MainWindow::applyOptions(MarkdownView* view) {
 }
 
 void MainWindow::onToggleOutline(wxCommandEvent&) {
-    if (!m_outline) {
+    if (!m_side) {
         return;
     }
-    wxAuiPaneInfo& pane = m_aui.GetPane(m_outline);
-    pane.Show(!pane.IsOk() || !pane.IsShown());
+    wxAuiPaneInfo& pane = m_aui.GetPane(m_side);
+    pane.Show(!pane.IsShown());
     m_aui.Update();
 }
 
@@ -501,10 +634,194 @@ void MainWindow::onThemeChoice(wxCommandEvent& event) {
     }
 }
 
+void MainWindow::buildBacklinkIndex() {
+    std::map<std::string, std::vector<std::string>> forward;
+    if (!m_tree || m_tree->root().empty()) {
+        m_backlinkIndex.build(forward);
+        return;
+    }
+    std::error_code ec;
+    int count = 0;
+    for (fs::recursive_directory_iterator
+             it(m_tree->root().ToUTF8().data(),
+                fs::directory_options::skip_permission_denied, ec),
+             end;
+         !ec && it != end && count < 5000; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        const std::string p = it->path().string();
+        if (!core::isMarkdownFile(p)) {
+            continue;
+        }
+        auto text = core::readTextFile(p);
+        if (!text.has_value()) {
+            continue;
+        }
+        std::vector<std::string> targets;
+        for (const auto& w : core::parseWikiLinks(*text)) {
+            targets.push_back(w.target);
+        }
+        for (const auto& ml : core::parseMarkdownLinks(*text)) {
+            if (!core::isExternalUrl(ml.url) && !ml.isImage) {
+                targets.push_back(ml.url);
+            }
+        }
+        forward[p] = std::move(targets);
+        ++count;
+    }
+    m_backlinkIndex.build(forward);
+}
+
+void MainWindow::refreshBacklinks() {
+    if (!m_backlinks) {
+        return;
+    }
+    MarkdownView* v = active();
+    if (v && !v->filePath().empty()) {
+        m_backlinks->showFor(v->filePath(), m_backlinkIndex);
+    } else {
+        m_backlinks->clear();
+    }
+}
+
+void MainWindow::onBacklinkActivate(wxCommandEvent& event) {
+    if (event.GetString().empty()) {
+        return;
+    }
+    openFile(event.GetString());
+}
+
+bool MainWindow::mermaidFilterAvailable() {
+    if (m_mermaidFilter >= 0) {
+        return m_mermaidFilter == 1;
+    }
+    m_mermaidFilter = 0;
+    for (const wxString& dir :
+         wxSplit(wxGetenv("PATH") ? wxGetenv("PATH") : "", ':')) {
+        if (!dir.empty() && wxFileName(dir + "/mermaid-filter").FileExists()) {
+            m_mermaidFilter = 1;
+            break;
+        }
+    }
+    return m_mermaidFilter == 1;
+}
+
+void MainWindow::onExportHtml(wxCommandEvent& e) { startExport(".html", 0); }
+void MainWindow::onExportPdf(wxCommandEvent& e) { startExport(".pdf", 1); }
+void MainWindow::onExportDocx(wxCommandEvent& e) { startExport(".docx", 2); }
+void MainWindow::onExportTxt(wxCommandEvent& e) { startExport(".txt", 3); }
+
+void MainWindow::startExport(const wxString& outExt, int kind) {
+    MarkdownView* view = active();
+    if (!view || *m_exportingFlag) {
+        return;
+    }
+    if (view->filePath().empty() || view->isModified()) {
+        if (!saveView(view, false)) {
+            SetStatusText("Please save the document before exporting.", 4);
+            return;
+        }
+    }
+    const std::string in = view->filePath().ToUTF8().data();
+    wxFileDialog dlg(this, "Export to " + outExt,
+                     wxFileName(view->filePath()).GetPath(),
+                     wxFileName(view->filePath()).GetName() + outExt,
+                     "Files (*" + outExt + ")|*" + outExt,
+                     wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() == wxID_CANCEL) {
+        return;
+    }
+    const std::string out = dlg.GetPath().ToUTF8().data();
+
+    if (kind == 3) {  // TXT: buffer directly (specs/export.md §2)
+        auto r = core::writeTextFile(out, view->text());
+        SetStatusText(r.success ? "Exported to plain text: " +
+                                      wxString::FromUTF8(out)
+                                : wxString::FromUTF8(r.error),
+                      4);
+        return;
+    }
+    core::exportpipeline::ExportArgs a =
+        kind == 0 ? core::exportpipeline::htmlArgs(in, out,
+                                                   mermaidFilterAvailable())
+        : kind == 1 ? core::exportpipeline::pdfArgs(in, out,
+                                                    mermaidFilterAvailable())
+                    : core::exportpipeline::docxArgs(in, out,
+                                                     mermaidFilterAvailable());
+    *m_exportingFlag = true;
+    SetStatusText("Exporting...");
+    const wxString label = kind == 0 ? "HTML" : kind == 1 ? "PDF" : "Word";
+    wxWindow* win = this;
+    runProc(a.argv, wxFileName::DirName(wxString::FromUTF8(in)).GetPath().ToUTF8().data(),
+            a.timeoutSec,
+            [win, label, out, flag = m_exportingFlag](ProcResult res) {
+                win->CallAfter([win, label, out, res, flag]() {
+                    MainWindow* mw = static_cast<MainWindow*>(win);
+                    *flag = false;
+                    if (res.timedOut) {
+                        wxMessageBox("Pandoc process timed out.",
+                                     "Export Failed");
+                    } else if (res.code != 0) {
+                        wxMessageBox(
+                            "Failed to export to " + label +
+                                ".\nError: " + wxString::FromUTF8(res.err),
+                            "Export Failed");
+                    } else {
+                        mw->SetStatusText(
+                            "Exported to " + label + ": " +
+                                wxString::FromUTF8(out),
+                            4);
+                    }
+                });
+            });
+}
+
+void MainWindow::trainWorkspace() {
+    if (!m_ctx.settings().get(core::settings::enableWordPrediction,
+                              core::settings::defEnableWordPrediction) ||
+        !m_tree || m_tree->root().empty()) {
+        return;
+    }
+    // Corpus: markdown files under the workspace (bounded), excluding the
+    // currently open docs' unsaved state (they retrain on edit).
+    std::string corpus;
+    std::error_code ec;
+    int count = 0;
+    for (fs::recursive_directory_iterator
+             it(m_tree->root().ToUTF8().data(),
+                fs::directory_options::skip_permission_denied, ec),
+             end;
+         !ec && it != end && count < 500; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        const std::string p = it->path().string();
+        if (!core::isMarkdownFile(p)) {
+            continue;
+        }
+        if (auto text = core::readTextFile(p)) {
+            corpus += *text;
+            corpus += ' ';
+        }
+        ++count;
+        if (corpus.size() > (8u << 20)) {
+            break;  // 8 MB cap
+        }
+    }
+    m_ctx.predictor().train(corpus);
+}
+
 void MainWindow::onSettings(wxCommandEvent&) {
     SettingsDialog dlg(this, m_ctx);
     if (dlg.ShowModal() != wxID_OK) {
         return;
+    }
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (v) {
+            applyOptions(v);
+        }
     }
     if (dlg.themeOrFontChanged()) {
         const ThemeTokens tokens = themeTokens();
@@ -549,6 +866,9 @@ void MainWindow::onOpenFolder(wxCommandEvent&) {
                     m_tree ? m_tree->root() : wxGetHomeDir());
     if (dlg.ShowModal() == wxID_OK) {
         m_tree->setRoot(dlg.GetPath());
+        trainWorkspace();
+        buildBacklinkIndex();
+        refreshBacklinks();
         auto& st = m_ctx.settings();
         st.set(std::string(core::settings::recentFolders) + "/last",
                dlg.GetPath().ToUTF8().data());
@@ -606,6 +926,7 @@ void MainWindow::onQuickOpen(wxCommandEvent&) {
 void MainWindow::onPageChanged(wxAuiNotebookEvent&) {
     updateTitle();
     refreshOutline();
+    refreshBacklinks();
 }
 
 void MainWindow::onCloseBook(wxAuiNotebookEvent& event) {

@@ -1,32 +1,55 @@
 # TreeMk (wxWidgets)
 
 TreeMk is a desktop markdown editor for note workspaces: live-preview editing
-in a single unified widget (no browser engine), wiki links `[[like this]]` with
-backlinks, a file-tree workspace, pandoc export, AI assistance and word
+in a single unified widget (no browser engine), wiki links `[[like this]]`
+with backlinks, a file-tree workspace, pandoc export, AI assistance and word
 prediction. Built on wxWidgets 3.2 + md4c + PCRE2; C++17; GPL v3.
 
-This tree (`wx/`) is the independent wxWidgets rewrite; spiral plans in
-`wx-migration-plan.md`, feature truth in `docs/features.md`.
-
-## Build
+## Build & run (Void Linux)
 
 ```
-cmake -B build -S . && cmake --build build --parallel && ./build/treemk
+sudo xbps-install -S wxWidgets-gtk3-devel wxWidgets-common-devel \
+  libpcre2-devel libmd4c-devel        # + pandoc, imagemagick, node (optional)
+
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+./build/treemk [file.md ...]
 ```
 
-Requires: wxWidgets ≥3.2 (core,base,adv,aui,html), a C++17 compiler, CMake
-≥3.20. Optional runtime: pandoc (export), node (formula/diagram pre-render).
+The gtk3 flavor (`wx-config-gtk3`) is auto-detected. Run the tests:
+`ctest --test-dir build`.
 
-On Void Linux the gtk3 flavor is auto-detected (`wx-config-gtk3`).
+Optional runtime tools (graceful degradation when absent):
+- **pandoc** — HTML/PDF/DOCX export
+- **node** + `tools/prerender` deps — formula/diagram pre-rendering
+  (`cd tools/prerender && npm install`); also **magick** (RSVG-backed)
+  for rasterization
+- **curl** — AI provider requests (no library dependency by design)
+
+### AI assistant
+
+Tools ▸ AI Assistant (Ctrl-Shift-A). Provider settings live in
+`~/.config/TreeMk/treemk.conf`; if unset, `PARVO_API_KEY`,
+`PARVO_BASE_URL`, `PARVO_MODEL` from the environment are used as fallback
+(OpenAI-compatible). Set `ai/enabled=true` or just export those vars.
+
+### Side panel
+
+Workspace (file tree), Outline, and Backlinks share one docked panel as
+tabs (right side; toggle with View ▸ Side Panel / F9).
 
 ## Layout
 
-- `src/` — wx application (app/, ui/window, ui/editor …)
-- `core/` — toolkit-free C++17 static library (links, model, settings-keys…)
-- `docs/` — features.md (product truth), specs/ (behavior specs), decisions/
-- `tests/` — unit (doctest, vendored), baselines/ (captured reference data)
+- `src/` — wx application (app/, ui/window, ui/editor, ui/tree, ui/panels,
+  ui/dialogs, ui/net)
+- `core/` — toolkit-free C++17 static library (links, model, toc, search,
+  history, predict, settings-keys, export args, AI payloads, Qt-settings
+  importer; PCRE2 via system lib, nlohmann/json vendored)
+- `docs/` — features.md (product truth), specs/ (behavior specs), help/
+- `tests/` — unit + golden (doctest, vendored), baselines/ (captured
+  reference data), manual-checklists/
 
 ## Status
 
-S0 (skeleton): opens, New/Open/Save into a temporary plain editor. See
-CHANGELOG.md.
+Feature-complete against the old Qt app per docs/features.md (S0–S7); S8 =
+dogfood + polish. See CHANGELOG.md.

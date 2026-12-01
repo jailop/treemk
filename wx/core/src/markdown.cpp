@@ -431,4 +431,54 @@ int indentColumns(std::string_view line) {
     return cols;
 }
 
+DocCounts countDocument(std::string_view text) {
+    DocCounts c;
+    bool inWord = false;
+    bool wordHasAlnum = false;
+    auto flush = [&]() {
+        if (inWord && wordHasAlnum) {
+            ++c.words;
+        }
+        inWord = false;
+        wordHasAlnum = false;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (ch == '\n') {
+            flush();
+            ++c.lines;
+            ++c.chars;
+            continue;
+        }
+        if (ch < 0x80) {
+            if (std::isspace(ch)) {
+                flush();
+            } else {
+                if (!inWord) {
+                    inWord = true;
+                }
+                if (std::isalnum(ch)) {
+                    wordHasAlnum = true;
+                }
+            }
+            ++c.chars;
+        } else {
+            // UTF-8 lead byte counts as a code point; continuation bytes
+            // belong to the current char/word.
+            if ((ch & 0xC0) != 0x80) {
+                if (!inWord) {
+                    inWord = true;
+                }
+                wordHasAlnum = true;  // letters assumed in non-ASCII ranges
+                ++c.chars;
+            }
+        }
+    }
+    flush();
+    if (!text.empty() && text.back() != '\n') {
+        ++c.lines;  // trailing line without newline still counts
+    }
+    return c;
+}
+
 }  // namespace treemk::core

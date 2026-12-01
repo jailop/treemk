@@ -43,6 +43,15 @@ bool utf8Cont(unsigned char c) {
     return (c & 0xC0) == 0x80;
 }
 
+std::string lowerAscii(std::string x) {
+    for (char& c : x) {
+        if (static_cast<unsigned char>(c) < 0x80) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+    }
+    return x;
+}
+
 std::string toUtf8(const wxString& s) {
     wxScopedCharBuffer b = s.ToUTF8();
     return std::string(b.data(), b.length());
@@ -1087,6 +1096,7 @@ void MarkdownView::moveVertical(bool down, bool extend) {
 void MarkdownView::noteEdit() {
     m_modified = true;
     relayout();
+    updatePrediction();
     syncScrollBar();
     wxCommandEvent ev(TREEMK_EVT_EDIT, GetId());
     ev.SetEventObject(this);
@@ -1256,6 +1266,53 @@ void MarkdownView::toggleTask() {
     Refresh();
 }
 
+void MarkdownView::updatePrediction() {
+    m_ghost.clear();
+    if (!m_predictor || !m_predictEnabled || hasSelection() ||
+        m_buffer.size() == 0) {
+        return;
+    }
+    const std::size_t line = m_buffer.lineOfPos(m_caret);
+    const std::size_t ls = m_buffer.lineStart(line);
+    const std::size_t le = m_buffer.lineEnd(line);
+    if (m_caret > le) {
+        return;
+    }
+    // Only complete when the caret sits at a word end and the char after is
+    // whitespace/EOL (reference parity: no mid-word ghost).
+    const char after = static_cast<char>(m_buffer.charAt(m_caret));
+    if (m_caret < le && after != ' ' && after != '\t') {
+        return;
+    }
+    std::string_view text = m_buffer.lineText(line);
+    std::size_t rel = m_caret - ls;
+    std::size_t b = rel;
+    while (b > 0 && isWordChar(static_cast<char>(text[b - 1]))) {
+        --b;
+    }
+    if (b == rel) {
+        return;  // caret not after a word
+    }
+    const std::string current(text.substr(b, rel - b));
+    // previous word
+    std::size_t pb = b;
+    while (pb > 0 && (text[pb - 1] == ' ' || text[pb - 1] == '\t')) {
+        --pb;
+    }
+    std::size_t pwEnd = pb;
+    while (pb > 0 && isWordChar(static_cast<char>(text[pb - 1]))) {
+        --pb;
+    }
+    const std::string prev(text.substr(pb, pwEnd - pb));
+
+    const std::string sugg = m_predictor->predict(current, prev);
+    if (sugg.size() > current.size() &&
+        lowerAscii(sugg.substr(0, current.size())) ==
+            lowerAscii(current)) {
+        m_ghost = sugg.substr(current.size());
+    }
+}
+
 // ---------- keys ----------
 
 void MarkdownView::onChar(wxKeyEvent& event) {
@@ -1332,6 +1389,20 @@ void MarkdownView::onChar(wxKeyEvent& event) {
 
 void MarkdownView::onKeyDown(wxKeyEvent& event) {
     const int code = event.GetKeyCode();
+    switch (code) {
+        case WXK_LEFT:
+        case WXK_RIGHT:
+        case WXK_HOME:
+        case WXK_END:
+        case WXK_ESCAPE:
+            if (!m_ghost.empty()) {
+                m_ghost.clear();
+                Refresh();
+            }
+            break;
+        default:
+            break;
+    }
     const bool ctrl = event.ControlDown() || event.MetaDown();
     const bool shift = event.ShiftDown();
 
@@ -1529,6 +1600,12 @@ void MarkdownView::onKeyDown(wxKeyEvent& event) {
             onEnter();
             return;
         case WXK_TAB:
+            if (!shift && !m_ghost.empty()) {
+                const std::string g = m_ghost;
+                m_ghost.clear();
+                insertAtCaret(g);
+                return;
+            }
             onTab(shift);
             return;
         case WXK_BACK: {
@@ -2004,8 +2081,10 @@ void MarkdownView::onCaretTimer(wxTimerEvent&) {
 
 void MarkdownView::onSize(wxSizeEvent& event) {
     const wxSize size = GetClientSize();
-    m_scrollBar->SetSize(size.x - kScrollBarWidth, 0, kScrollBarWidth,
-                         size.y);
+    const int w = std::max(0, size.x);
+    const int h = std::max(1, size.y);
+    m_scrollBar->SetSize(std::max(0, w - kScrollBarWidth), 0, kScrollBarWidth,
+                         h);
     m_lineHashes.clear();  // width changed: force full re-wrap
     relayout();
     clampScroll();
@@ -2280,6 +2359,14 @@ void MarkdownView::onPaint(wxPaintEvent&) {
         drawLinkUnderlines(dc);
     }
     drawFindUnderlines(dc);
+
+    if (!m_ghost.empty() && HasFocus()) {
+        const wxPoint cp = caretPixel();
+        dc.SetTextForeground(m_theme.secondary);
+        dc.SetFont(m_measurer->font(LineStyle::Text));
+        dc.DrawText(wxString::FromUTF8(m_ghost.data(), m_ghost.size()),
+                    cp.x + 1, cp.y);
+    }
 
     if (m_caretVisible && HasFocus()) {
         const wxPoint cp = caretPixel();

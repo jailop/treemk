@@ -14,6 +14,7 @@
 
 #include "treemk/markdown.hpp"
 #include "treemk/prerender.hpp"
+#include "treemk/predict.hpp"
 #include "treemk/tables.hpp"
 #include "ui/editor/Layout.hpp"
 #include "ui/editor/TextBuffer.hpp"
@@ -89,6 +90,20 @@ public:
                            const wxString& toolDir);
     // Public drop entry (used by the file drop target).
     void dropFiles(const std::vector<wxString>& paths);
+    // Insert literal text at the caret (formula dialog, S5.5).
+    void insertText(const std::string& utf8) { insertAtCaret(utf8); }
+    // Word/char counts for the status bar (S7.5).
+    core::DocCounts counts() const { return core::countDocument(text()); }
+    // Word prediction (S6.6): ghost text after the caret; Tab accepts.
+    void setPredictor(const treemk::core::predict::WordPredictor* p,
+                      bool enabled) {
+        m_predictor = p;
+        m_predictEnabled = enabled;
+        if (!enabled) {
+            m_ghost.clear();
+            Refresh();
+        }
+    }
 
 private:
     struct LineMetrics {
@@ -242,6 +257,16 @@ private:
     bool m_hoverLink = false;
     bool m_sourceMode = false;
     bool m_hadBom = false;
+    const treemk::core::predict::WordPredictor* m_predictor = nullptr;
+    bool m_predictEnabled = true;
+    std::string m_ghost;  // completion shown after caret
+    void updatePrediction();
+    void clearPrediction() {
+        if (!m_ghost.empty()) {
+            m_ghost.clear();
+            Refresh();
+        }
+    }
     bool m_autoIndent = true;
     bool m_linkUnderlines = true;
     struct TaskBox {
