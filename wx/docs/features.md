@@ -16,7 +16,7 @@ vs. the old app. Spiral tags note where each lands.
 - [~] find in document, regex (S1 find bar); replace later
 - [x] auto-indent; auto-close brackets incl. nested pairs + selection wrap `[n]` (S1, `specs/keys.md`)
 - [ ] line break/join; insert date/time; word count (S1 / S7)
-- [ ] paste images from clipboard → saved to `images/`, inserted, rendered (S4)
+- [x] paste images from clipboard → saved to `images/`, inserted, rendered (S4)
 - [ ] markdown editing WITH live rendering in the same widget `[n]` (D1; S1
   text styling → S3 full; replaces the old separate preview pane `[m]`)
 - [ ] word prediction: workspace vocabulary, ghost text + popup, Tab accept (S6)
@@ -32,7 +32,8 @@ vs. the old app. Spiral tags note where each lands.
 - [x] quick open, Ctrl+P, fuzzy (S2)
 - [x] recent folders menu (S1)
 - [x] global search dialog (S2)
-- [ ] drag & drop file → editor link (S4)
+- [~] drag & drop file → editor link (S4 done); tree-internal move/copy
+      deferred (logged)
 
 ## Content rendering (inside the editor widget)
 - [x] headings / inline code / blockquote bars / rules drawn; emphasis
@@ -40,8 +41,10 @@ vs. the old app. Spiral tags note where each lands.
       (markers hidden away from caret, Ctrl+Shift+M source mode) (S3)
 - [x] task checkboxes: drawn, click + Ctrl+Space toggle, states ` ` `x` `X` `.`
       with parent derivation (`specs/tasks.md`) (S3)
-- [ ] inline images: async load, placeholder, width clamp, click → viewer (S4)
-- [ ] GFM tables: measure/align/wrap, click → edit source cell (S4)
+- [x] inline images: async load, placeholder, width clamp, click → viewer (S4)
+      (v1: local files only, network images render as placeholder)
+- [~] GFM tables: measured columns, alignments, grid, caret-in-cell editing
+      (S4 v1); word-wrap within cells deferred (v1 clips, documented)
 - [ ] LaTeX `$…$` / `$$…$$` via pre-rendered SVG, node worker, source-text
       fallback when node absent (D2) (S5)
 - [ ] Mermaid via pre-rendered SVG, same pipeline (S5)

@@ -35,6 +35,8 @@ private:
     MarkdownView* active() const;
     ThemeTokens themeTokens() const;
     void applyOptions(MarkdownView* view);
+    wxString m_prerenderCache;
+    wxString m_prerenderTools;
     void newTab();
     void onCloseBook(wxAuiNotebookEvent& event);
     void onPageChanged(wxAuiNotebookEvent& event);

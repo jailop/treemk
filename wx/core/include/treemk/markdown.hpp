@@ -95,6 +95,18 @@ struct StyledSpan {
 // a heading). Sorted by start.
 std::vector<StyledSpan> styledSpans(std::string_view line);
 
+struct LatexSpan {
+    std::size_t start = 0;  // line-local, includes the $ delimiters
+    std::size_t length = 0;
+    std::string content;    // tex between the $s
+    bool display = false;   // $$...$$ (single-line form)
+};
+
+// Inline $...$ and single-line $$...$$ spans (line-local offsets). Content
+// must not be empty and must not start/end with whitespace (avoids price
+// strings like "$ 5"). Used by the S5 prerender pipeline.
+std::vector<LatexSpan> latexSpans(std::string_view line);
+
 struct ListItemInfo {
     bool valid = false;
     bool ordered = false;

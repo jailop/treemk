@@ -193,3 +193,22 @@ TEST_CASE("markdown: heading prefix is a Marker span") {
     CHECK(spans[0].start == 0);
     CHECK(spans[0].length == 4);  // "### "
 }
+
+TEST_CASE("markdown: latexSpans") {
+    auto a = latexSpans("energy $E=mc^2$ here");
+    REQUIRE(a.size() == 1);
+    CHECK(a[0].content == "E=mc^2");
+    CHECK(!a[0].display);
+    auto b = latexSpans("$$\\int_0^1 x dx$$ alone");
+    REQUIRE(b.size() == 1);
+    CHECK(b[0].display);
+    CHECK(b[0].content == "\\int_0^1 x dx");
+    // prices rejected (space-adjacent)
+    CHECK(latexSpans("costs $ 5 and 6 $ total").empty());
+    auto esc = latexSpans("escaped \\$not$ math");
+    CHECK((esc.empty() || esc[0].start == 8));
+    // unterminated single $
+    CHECK(latexSpans("a $b c").empty());
+    // two inline spans
+    CHECK(latexSpans("$a$ and $b$").size() == 2);
+}

@@ -15,6 +15,7 @@
 #include "ui/tree/FileTreePanel.hpp"
 #include "ui/panels/OutlinePanel.hpp"
 #include "ui/dialogs/SettingsDialog.hpp"
+#include "treemk/prerender.hpp"
 #include "treemk/settings.hpp"
 #include "treemk/fileutils.hpp"
 #include "treemk/links.hpp"
@@ -169,7 +170,17 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     m_pollTimer.SetOwner(this, 1);
     m_pollTimer.Start(2000);
 
-    Centre();
+    // Pre-render pipeline locations (S5). Cache under the config dir; tools
+    // found via env / baked-in source path / next to the executable.
+    m_prerenderCache =
+        (wxStandardPaths::Get().GetUserConfigDir() + "/TreeMk/prerender");
+    wxFileName::Mkdir(m_prerenderCache, 0755, wxPATH_MKDIR_FULL);
+    if (auto dir = core::prerender::findToolDir(
+            wxTheApp ? wxString(wxTheApp->argv[0]).ToUTF8().data()
+                     : std::string_view{},
+            TREEMK_PRERENDER_DIR)) {
+        m_prerenderTools = wxString::FromUTF8(*dir);
+    }
     wxString lastFolder = m_ctx.settings().get(
         std::string(core::settings::recentFolders) + "/last",
         std::string_view{});
@@ -438,6 +449,7 @@ void MainWindow::onLink(MarkdownView* view, const wxString& rawTarget,
 }
 
 void MainWindow::applyOptions(MarkdownView* view) {
+    view->setPrerenderPaths(m_prerenderCache, m_prerenderTools);
     auto& st = m_ctx.settings();
     view->setOptions(st.get(core::settings::autoIndent,
                            core::settings::defAutoIndent),

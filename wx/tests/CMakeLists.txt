@@ -57,3 +57,7 @@ add_test(NAME ModelGolden COMMAND test_model_golden)
 add_executable(test_tables_images unit/test_tables_images.cpp)
 target_link_libraries(test_tables_images PRIVATE treemk_core doctest_with_main)
 add_test(NAME TablesImages COMMAND test_tables_images)
+
+add_executable(test_prerender unit/test_prerender.cpp)
+target_link_libraries(test_prerender PRIVATE treemk_core doctest_with_main)
+add_test(NAME Prerender COMMAND test_prerender)

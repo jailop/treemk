@@ -12,7 +12,13 @@
 #include <wx/imagxpm.h>
 #include <wx/imagiff.h>
 #include <wx/dir.h>
+#include <wx/filename.h>
 #include <wx/msgdlg.h>
+#include <wx/utils.h>
+
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <thread>
 
 #include <algorithm>
@@ -20,13 +26,12 @@
 #include <cstdlib>
 #include <cstring>
 
-class ViewDropTarget;  // fwd: full definition at bottom
-
 #include "treemk/fileutils.hpp"
 #include "treemk/images.hpp"
 #include "treemk/markdown.hpp"
 #include "treemk/regex.hpp"
 #include "treemk/slug.hpp"
+#include "treemk/prerender.hpp"
 
 namespace treemk::ui {
 namespace {
@@ -104,6 +109,23 @@ wxDEFINE_EVENT(TREEMK_EVT_EDIT, wxCommandEvent);
 wxDEFINE_EVENT(TREEMK_EVT_LINK, wxCommandEvent);
 wxDEFINE_EVENT(TREEMK_EVT_IMAGE_READY, wxCommandEvent);
 
+class ViewDropTarget : public wxFileDropTarget {
+public:
+    explicit ViewDropTarget(MarkdownView* view) : m_view(view) {}
+    bool OnDropFiles(wxCoord x, wxCoord y,
+                     const wxArrayString& filenames) override {
+        std::vector<wxString> paths;
+        paths.reserve(filenames.size());
+        for (const wxString& f : filenames) {
+            paths.push_back(f);
+        }
+        m_view->dropFiles(paths);
+        return true;
+    }
+
+private:
+    MarkdownView* m_view;
+};
 MarkdownView::MarkdownView(wxWindow* parent, const ThemeTokens& theme)
     : wxControl(parent, wxID_ANY, wxDefaultPosition, {400, 300},
                 wxWANTS_CHARS),
@@ -206,6 +228,305 @@ std::uint64_t fnv1a(std::string_view text) {
 // Detect image blocks and GFM tables. Uses per-line core helpers; block
 // accumulation lives here so no O(document) re-scan happens (line starts are
 // already known through the buffer).
+namespace {
+// Run argv to completion from a worker thread WITHOUT the wx event loop
+// (wxExecute SYNC is main-thread-only). Returns exit code, or -1 on spawn
+// failure. stdout/stderr redirected to devnull.
+int runAndWait(const std::vector<std::string>& argv) {
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const std::string& a : argv) {
+        cargv.push_back(const_cast<char*>(a.c_str()));
+    }
+    cargv.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(cargv[0], cargv.data());
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+}  // namespace
+
+void MarkdownView::setPrerenderPaths(const wxString& cacheRoot,
+                                     const wxString& toolDir) {
+    m_cacheRoot = cacheRoot.ToUTF8().data();
+    m_toolDir = toolDir.ToUTF8().data();
+    relayout();
+    Refresh();
+}
+
+// Multi-line $$ display math and ```mermaid fences render as one image.
+// Inline $...$ keeps styled source (per-span inline raster is a later
+// refinement; the plan's degradation path allows raw until ready).
+void MarkdownView::detectDiagrams() {
+    if (m_toolDir.empty() || m_cacheRoot.empty()) {
+        return;  // no node/cache -> leave formulas as source text
+    }
+    const std::string version = "mj3.2.2/mm11.12";
+    const std::size_t n = m_buffer.lineCount();
+    for (std::size_t i = 0; i < n && i < m_lines.size(); ++i) {
+        if (i < m_fenced.size() && m_fenced[i] == 2) {
+            // ```mermaid ... ```
+            std::string_view meta = m_buffer.lineText(i);
+            const std::size_t tick = meta.find("```");
+            std::string lang =
+                tick == std::string_view::npos
+                    ? std::string()
+                    : std::string(core::trim(meta.substr(tick + 3)));
+            if (lang != "mermaid") {
+                continue;  // other fences stay code blocks (normal handling)
+            }
+            std::size_t close = n;
+            std::string body;
+            for (std::size_t j = i + 1; j < n; ++j) {
+                std::string_view l = m_buffer.lineText(j);
+                if (l.find("```") != std::string_view::npos) {
+                    close = j;
+                    break;
+                }
+                body += std::string(l);
+                body += "\n";
+            }
+            if (close == n || core::trim(body).empty()) {
+                continue;  // unterminated: show raw
+            }
+            Diagram d;
+            d.kind = core::prerender::Kind::Mermaid;
+            d.source = core::trim(body);
+            d.display = true;
+            d.startLine = i;
+            d.endLine = close;
+            d.key = core::prerender::cacheKey(d.kind, d.source, d.display,
+                                              version);
+            const int idx = static_cast<int>(m_diagrams.size());
+            m_diagrams.push_back(std::move(d));
+            m_lines[i].diagram = idx;
+            for (std::size_t j = i + 1; j <= close && j < m_lines.size();
+                 ++j) {
+                m_lines[j].diagram = -2;  // hidden continuation
+            }
+            i = close;
+            continue;
+        }
+
+        std::string_view text = m_buffer.lineText(i);
+        if (i < m_fenced.size() && m_fenced[i] == 1) {
+            continue;  // inside a non-mermaid fence
+        }
+        const std::string lt = core::trim(text);
+        if (lt.rfind("$$", 0) == 0) {
+        }
+        if (lt.rfind("$$", 0) != 0) {
+            continue;
+        }
+        // single-line $$...$$ or an opening block
+        std::string body;
+        std::size_t close = i;
+        const std::size_t innerEnd = lt.rfind("$$");
+        if (lt.size() > 4 && innerEnd != std::string::npos &&
+            innerEnd >= 2) {
+            body = lt.substr(2, innerEnd - 2);  // one-line display math
+        } else {
+            body = lt.substr(2);
+            for (std::size_t j = i + 1; j < n; ++j) {
+                const std::string l = core::trim(m_buffer.lineText(j));
+                if (l == "$$" ||
+                    (l.size() >= 2 && l.rfind("$$") != std::string::npos &&
+                     l != lt)) {
+                    if (l == "$$") {
+                        close = j;
+                    } else {
+                        const std::size_t e = l.rfind("$$");
+                        body += l.substr(0, e);
+                        close = j;
+                    }
+                    break;
+                }
+                body += l;
+                body += "\n";
+                close = j;
+            }
+            if (close == i) {
+                continue;  // unterminated
+            }
+        }
+        if (core::trim(body).empty()) {
+            continue;
+        }
+        Diagram d;
+        d.kind = core::prerender::Kind::Tex;
+        d.source = core::trim(body);
+        d.display = true;
+        d.startLine = i;
+        d.endLine = close;
+        d.key = core::prerender::cacheKey(d.kind, d.source, d.display,
+                                          version);
+        const int idx = static_cast<int>(m_diagrams.size());
+        m_diagrams.push_back(std::move(d));
+        m_lines[i].diagram = idx;
+        for (std::size_t j = i + 1; j <= close && j < m_lines.size(); ++j) {
+            m_lines[j].diagram = -2;
+        }
+        i = close;
+    }
+}
+
+void MarkdownView::requestPrerender(const Diagram& d) {
+    if (m_toolDir.empty() || m_cacheRoot.empty()) {
+        return;
+    }
+    const std::string png = core::prerender::rasterPath(m_cacheRoot, d.key);
+    auto it = m_images.find(png);
+    if (it != m_images.end() &&
+        (it->second.bitmap.IsOk() || it->second.loading ||
+         it->second.failed)) {
+        return;  // cached raster, in flight, or previously failed
+    }
+    if (core::prerender::ready(m_cacheRoot, d.key)) {
+        requestImageLoad(wxString::FromUTF8(png));  // file exists: load it
+        return;
+    }
+    if (core::prerender::readPendingMarker(m_cacheRoot, d.key)) {
+        return;  // a worker already owns this key right now
+    }
+    core::prerender::markPending(m_cacheRoot, d.key);
+    m_images[png].loading = true;
+    m_pendingImages.insert(png);  // pollImages drains the shared bag
+    if (!m_imagePollTimer.IsRunning()) {
+        m_imagePollTimer.Start(120);
+    }
+    std::string toolDir = m_toolDir;
+    std::string cacheRoot = m_cacheRoot;
+    std::string key = d.key;
+    std::string source = d.source;
+    std::string svg = core::prerender::svgPath(cacheRoot, key);
+    std::string raster = png;
+    bool display = d.display;
+    bool mermaid = d.kind == core::prerender::Kind::Mermaid;
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
+    std::shared_ptr<ImageBag> bag = m_imageBag;
+    std::thread([toolDir, cacheRoot, key, source, svg, raster, display,
+                 mermaid, alive, bag]() {
+        // 1) node worker -> SVG file
+        wxString script =
+            wxString::FromUTF8((toolDir + (mermaid ? "/mermaid2svg.mjs"
+                                                   : "/tex2svg.mjs")));
+        std::vector<wxString> argv;
+        argv.push_back("node");
+        argv.push_back(script);
+        if (!mermaid && display) {
+            argv.push_back("--display");
+        }
+        argv.push_back("--out");
+        argv.push_back(wxString::FromUTF8(svg));
+        // pass source as a single argv element to avoid shell quoting
+        argv.push_back(wxString::FromUTF8(source));
+        std::vector<std::string> cargv;
+        for (const wxString& a : argv) {
+            cargv.push_back(a.ToUTF8().data());
+        }
+        auto failNow = [&]() {
+            if (alive->load()) {
+                core::prerender::markFail(cacheRoot, key);
+                std::lock_guard<std::mutex> lock(bag->mu);
+                bag->failed.push_back(raster);
+            }
+        };
+        int rc = runAndWait(cargv);
+        if (rc != 0 || !wxFileName(svg).FileExists()) {
+            failNow();
+            return;
+        }
+        // 2) rasterize SVG -> PNG (RSVG-backed ImageMagick; transparent bg)
+        std::vector<wxString> magick;
+        magick.push_back("magick");
+        magick.push_back("-density");
+        magick.push_back("192");
+        magick.push_back("-background");
+        magick.push_back("none");
+        magick.push_back("-fill");
+        magick.push_back("black");
+        magick.push_back(wxString::FromUTF8(svg));
+        magick.push_back(wxString::FromUTF8(raster));
+        std::vector<std::string> margv;
+        for (const wxString& a : magick) {
+            margv.push_back(a.ToUTF8().data());
+        }
+        int prc = runAndWait(margv);
+        if (prc != 0 || !wxFileName(raster).FileExists()) {
+            failNow();
+            return;
+        }
+        auto img = std::make_shared<wxImage>();
+        if (!img->LoadFile(wxString::FromUTF8(raster))) {
+            if (alive->load()) {
+                core::prerender::markFail(cacheRoot, key);
+            }
+            return;
+        }
+        core::prerender::markOk(cacheRoot, key);
+        std::lock_guard<std::mutex> lock(bag->mu);
+        bag->done.emplace_back(raster, img);
+    }).detach();
+}
+
+void MarkdownView::drawDiagramLine(wxDC& dc, const LineMetrics& lm, int acc,
+                                   int availWidth) {
+    if (lm.diagram < 0 ||
+        lm.diagram >= static_cast<int>(m_diagrams.size())) {
+        return;  // hidden continuation or stale index
+    }
+    const Diagram& d = m_diagrams[lm.diagram];
+    const std::string png = core::prerender::rasterPath(m_cacheRoot, d.key);
+    auto it = m_images.find(png);
+    if (it != m_images.end() && it->second.bitmap.IsOk()) {
+        const wxSize nat = it->second.bitmap.GetSize();
+        const int w = std::min(nat.GetWidth() / 2, availWidth);  // 2x source
+        const int h = std::max(
+            12, static_cast<int>(static_cast<double>(nat.GetHeight()) *
+                                 w / std::max(1, nat.GetWidth() / 2)));
+        if (w * 2 == nat.GetWidth()) {
+            dc.DrawBitmap(it->second.bitmap, kMarginX, acc + 2, true);
+        } else {
+            wxImage scaled =
+                it->second.bitmap.ConvertToImage().Scale(w, h,
+                                                         wxIMAGE_QUALITY_HIGH);
+            dc.DrawBitmap(wxBitmap(scaled), kMarginX, acc + 2, true);
+        }
+        return;
+    }
+    if (it != m_images.end() && it->second.failed) {
+        // keep raw source visible on failure: caller already skipped text
+        // paint for this line, so re-draw the source line dimmed.
+        dc.SetTextForeground(m_theme.secondary);
+        dc.SetFont(m_measurer->font(LineStyle::Text));
+        dc.DrawText(
+            wxString::FromUTF8(d.source.data(), d.source.size()), kMarginX,
+            acc + 2);
+        return;
+    }
+    // pending: dim source line (raw until ready)
+    dc.SetTextForeground(m_theme.secondary);
+    dc.SetFont(m_measurer->font(LineStyle::Text));
+    const std::string_view line = m_buffer.lineText(d.startLine);
+    dc.DrawText(wxString::FromUTF8(line.data(), line.size()), kMarginX,
+                acc + 2);
+}
+
 void MarkdownView::detectBlocks() {
     m_tables.clear();
     for (std::size_t i = 0; i < m_lines.size(); ++i) {
@@ -213,7 +534,9 @@ void MarkdownView::detectBlocks() {
         m_lines[i].tableRow = -1;
         m_lines[i].imageLine = false;
         m_lines[i].imagePath.Clear();
+        m_lines[i].diagram = -1;
     }
+    m_diagrams.clear();
     const std::size_t n = m_buffer.lineCount();
     for (std::size_t i = 0; i < n && i < m_lines.size(); ++i) {
         const std::size_t fenceIdx = i < m_fenced.size() ? m_fenced[i] : 0;
@@ -447,13 +770,23 @@ void MarkdownView::relayout() {
                  k <= i + 1 && k < m_buffer.lineCount(); ++k) {
                 const std::string_view t = m_buffer.lineText(k);
                 if (t.find('|') != std::string_view::npos ||
-                    t.find("!(") != std::string_view::npos) {
+                    t.find("!(") != std::string_view::npos ||
+                    t.find('$') != std::string_view::npos ||
+                    t.find("mermaid") != std::string_view::npos) {
                     blocksMayChange = true;
                 }
             }
         }
         if (blocksMayChange) {
             detectBlocks();
+            detectDiagrams();
+        }
+        for (std::size_t i = 0; i < m_lines.size(); ++i) {
+            if (m_lines[i].diagram >= 0 &&
+                m_lines[i].diagram <
+                    static_cast<int>(m_diagrams.size())) {
+                requestPrerender(m_diagrams[m_lines[i].diagram]);
+            }
         }
         m_lineHashes = std::move(newHashes);
         return;
@@ -476,9 +809,14 @@ void MarkdownView::relayout() {
         m_lineStyles[i] = static_cast<unsigned char>(style);
     }
     detectBlocks();
+    detectDiagrams();
     for (std::size_t i = 0; i < m_lines.size(); ++i) {
         if (m_lines[i].imageLine && !m_lines[i].imagePath.empty()) {
             requestImageLoad(m_lines[i].imagePath);
+        }
+        if (m_lines[i].diagram >= 0 &&
+            m_lines[i].diagram < static_cast<int>(m_diagrams.size())) {
+            requestPrerender(m_diagrams[m_lines[i].diagram]);
         }
     }
     // Image lines: reserve display height (loaded bitmap or placeholder).
@@ -491,6 +829,27 @@ void MarkdownView::relayout() {
             if (h > 0) {
                 m_lines[i].height = h + 6;
             }
+        }
+        if (m_lines[i].diagram >= 0 &&
+            m_lines[i].diagram < static_cast<int>(m_diagrams.size()) &&
+            !m_sourceMode) {
+            const Diagram& d = m_diagrams[m_lines[i].diagram];
+            const std::string png =
+                core::prerender::rasterPath(m_cacheRoot, d.key);
+            auto it = m_images.find(png);
+            const int avail =
+                std::max(80, GetClientSize().x - 2 * kMarginX -
+                                 kScrollBarWidth);
+            int h = 40;  // pending/fallback: one dimmed source line-ish
+            if (it != m_images.end() && it->second.bitmap.IsOk()) {
+                const wxSize nat = it->second.bitmap.GetSize();
+                const int w = std::min(nat.GetWidth() / 2, avail);
+                h = std::max(
+                    24, static_cast<int>(static_cast<double>(
+                            nat.GetHeight()) *
+                        w / std::max(1, nat.GetWidth() / 2)));
+            }
+            m_lines[i].height = h + 6;
         }
     }
     m_lineHashes = std::move(newHashes);
@@ -597,8 +956,6 @@ wxPoint MarkdownView::caretPixel() const {
 }
 
 // ---------- selection/caret ----------
-
-class ViewDropTarget;
 
 bool MarkdownView::hasSelection() const {
     return m_selAnchor != kNoSel && m_selAnchor != m_caret;
@@ -1815,6 +2172,26 @@ void MarkdownView::onPaint(wxPaintEvent&) {
                 acc += lm.height;
                 continue;
             }
+            if (lm.diagram >= 0 && !m_sourceMode) {
+                drawDiagramLine(dc, lm, acc,
+                                GetClientSize().x - 2 * kMarginX -
+                                    kScrollBarWidth);
+                acc += lm.height;
+                continue;
+            }
+            if (lm.diagram == -2 && !m_sourceMode) {
+                // Hidden continuation of a $$ / mermaid block: show the raw
+                // line dimmed so the block stays editable and visually
+                // coherent under the rendered raster.
+                dc.SetTextForeground(m_theme.secondary);
+                dc.SetFont(m_measurer->font(LineStyle::Text));
+                const std::string_view text = m_buffer.lineText(i);
+                dc.DrawText(
+                    wxString::FromUTF8(text.data(), text.size()), kMarginX,
+                    acc);
+                acc += lm.height;
+                continue;
+            }
             if (style == LineStyle::Code || style == LineStyle::FencedMeta) {
                 dc.SetBrush(m_theme.codeBackground);
                 dc.SetPen(*wxTRANSPARENT_PEN);
@@ -2077,15 +2454,17 @@ void MarkdownView::drawImageLine(wxDC& dc, const LineMetrics& lm, int acc,
     if (it != m_images.end() && it->second.bitmap.IsOk()) {
         const wxSize natural = it->second.bitmap.GetSize();
         const int w = std::min(natural.GetWidth(), availWidth);
-        const int h = std::max(
-            24, static_cast<int>(static_cast<double>(natural.GetHeight()) *
-                                 w / std::max(1, natural.GetWidth())));
-        dc.DrawBitmap(it->second.bitmap, kMarginX, acc + 2, true);
-        // width clamp may need scaling: wxBitmap has no scale draw on wxDC;
-        // draw scaled copy when clamped
-        if (w != natural.GetWidth()) {
-            wxImage scaled = it->second.bitmap.ConvertToImage().Scale(
-                w, h, wxIMAGE_QUALITY_HIGH);
+        if (w == natural.GetWidth()) {
+            dc.DrawBitmap(it->second.bitmap, kMarginX, acc + 2, true);
+        } else {
+            // wxDC has no scaled blit: pre-scale the image once.
+            const int h = std::max(
+                24, static_cast<int>(static_cast<double>(
+                        natural.GetHeight()) *
+                    w / std::max(1, natural.GetWidth())));
+            wxImage scaled =
+                it->second.bitmap.ConvertToImage().Scale(
+                    w, h, wxIMAGE_QUALITY_HIGH);
             dc.DrawBitmap(wxBitmap(scaled), kMarginX, acc + 2, true);
         }
         return;
@@ -2125,9 +2504,9 @@ void MarkdownView::drawTableLine(wxDC& dc, const LineMetrics& lm, int acc) {
             const core::Align a = c < t.block.aligns.size()
                                ? t.block.aligns[c]
                                : core::Align::Left;
-            if (a == Align::Center) {
+            if (a == core::Align::Center) {
                 tx = x + std::max(5, (cw - tw) / 2);
-            } else if (a == Align::Right) {
+            } else if (a == core::Align::Right) {
                 tx = x + std::max(5, cw - tw - 5);
             }
             dc.SetTextForeground(row.header ? m_theme.heading : m_theme.text);
@@ -2247,24 +2626,9 @@ std::size_t MarkdownView::tablePosForX(const LineMetrics& lm, std::size_t line,
 }
 
 // ---------- drop & paste ----------
-
-class ViewDropTarget : public wxFileDropTarget {
-public:
-    explicit ViewDropTarget(MarkdownView* view) : m_view(view) {}
-    bool OnDropFiles(wxCoord x, wxCoord y,
-                     const wxArrayString& filenames) override {
-        std::vector<wxString> paths;
-        paths.reserve(filenames.size());
-        for (const wxString& f : filenames) {
-            paths.push_back(f);
-        }
-        m_view->dropFiles(paths);
-        return true;
-    }
-
-private:
-    MarkdownView* m_view;
-};
+void MarkdownView::dropFiles(const std::vector<wxString>& paths) {
+    onDropFiles(paths);
+}
 
 void MarkdownView::onDropFiles(const std::vector<wxString>& paths) {
     insertDroppedFiles(paths);
@@ -2274,31 +2638,25 @@ void MarkdownView::insertDroppedFiles(const std::vector<wxString>& paths) {
     if (paths.empty()) {
         return;
     }
-    const std::string doc = m_path.ToUTF8().data();
-    std::string text;
+    const wxString doc = m_path;
+    wxString text;
     for (const wxString& p : paths) {
-        const std::string full = p.ToUTF8().data();
-        wxString name = wxFileName(p).GetFullName();
-        std::string rel = full;
+        const wxString name = wxFileName(p).GetFullName();
+        wxString rel = p;
         if (!doc.empty()) {
-            wxFileName fn(wxString::FromUTF8(full));
-            const wxString relPath = [&] {
-                wxFileName f = fn;
-                f.MakeRelativeTo(wxFileName::DirName(
-                    wxFileName(wxString::FromUTF8(doc)).GetPathWithSep()));
-                return f.GetFullPath();
-            }();
-            if (!relPath.StartsWith("..") && relPath != full) {
-                rel = relPath.ToUTF8().data();
+            wxFileName f(p);
+            f.MakeRelativeTo(wxFileName(doc).GetPath());
+            if (!f.GetFullPath().StartsWith("..")) {
+                rel = f.GetFullPath();
             }
         }
-        if (core::isImageFile(full)) {
-            text += "![" + name.ToUTF8().data() + "](" + rel + ")\n\n";
+        if (core::isImageFile(p.ToUTF8().data())) {
+            text += "![" + name + "](" + rel + ")\n\n";
         } else {
-            text += "[" + name.ToUTF8().data() + "](" + rel + ")\n\n";
+            text += "[" + name + "](" + rel + ")\n\n";
         }
     }
-    insertAtCaret(text);
+    insertAtCaret(std::string(text.ToUTF8().data(), text.ToUTF8().length()));
 }
 
 void MarkdownView::pasteImage() {
@@ -2311,7 +2669,7 @@ void MarkdownView::pasteImage() {
         return;
     }
     wxBitmapDataObject data;
-    const bool ok = wxTheClipboard->GetData(data) && data.IsSupported();
+    const bool ok = wxTheClipboard->GetData(data);
     wxTheClipboard->Close();
     if (!ok) {
         return;

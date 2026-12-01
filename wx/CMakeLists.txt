@@ -41,7 +41,8 @@ add_executable(treemk
 )
 target_include_directories(treemk PRIVATE src)
 target_compile_definitions(treemk PRIVATE
-  TREEMK_VERSION="${PROJECT_VERSION}")
+  TREEMK_VERSION="${PROJECT_VERSION}"
+  TREEMK_PRERENDER_DIR="${CMAKE_SOURCE_DIR}/tools/prerender")
 target_link_libraries(treemk PRIVATE treemk_core treemk_editor_model ${wxWidgets_LIBRARIES})
 
 if(TREEMK_BUILD_TESTS)

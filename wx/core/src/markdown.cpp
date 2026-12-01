@@ -327,6 +327,62 @@ std::vector<StyledSpan> styledSpans(std::string_view line) {
     return out;
 }
 
+std::vector<LatexSpan> latexSpans(std::string_view line) {
+    std::vector<LatexSpan> out;
+    std::size_t i = 0;
+    while (i < line.size()) {
+        if (line[i] != '$') {
+            ++i;
+            continue;
+        }
+        if (i > 0 && line[i - 1] == '\\') {
+            ++i;  // escaped \$
+            continue;
+        }
+        const bool display = i + 1 < line.size() && line[i + 1] == '$';
+        const std::size_t openLen = display ? 2 : 1;
+        const std::size_t close = line.find("$$", i + openLen);
+        const std::size_t closeSingle = line.find('$', i + openLen);
+        std::size_t end = std::string_view::npos;
+        std::size_t closeLen = 0;
+        if (display) {
+            if (close != std::string_view::npos) {
+                end = close;
+                closeLen = 2;
+            }
+        } else if (closeSingle != std::string_view::npos &&
+                   (close == std::string_view::npos ||
+                    closeSingle < close)) {
+            end = closeSingle;
+            closeLen = 1;
+        } else if (display) {
+            // unterminated $$ on line: skip both $
+            i += 2;
+            continue;
+        } else {
+            ++i;
+            continue;
+        }
+        if (end != std::string_view::npos && end > i + openLen) {
+            std::string_view content = line.substr(i + openLen,
+                                                   end - (i + openLen));
+            if (!content.empty() && content.front() != ' ' &&
+                content.back() != ' ') {
+                LatexSpan sp;
+                sp.start = i;
+                sp.length = end + closeLen - i;
+                sp.content = std::string(content);
+                sp.display = display;
+                out.push_back(std::move(sp));
+                i = end + closeLen;
+                continue;
+            }
+        }
+        i += openLen;
+    }
+    return out;
+}
+
 std::vector<HeadingInfo> extractOutline(std::string_view text) {
     std::vector<HeadingInfo> out;
     // Fenced code blocks can contain "# comment" lines; skip inside fences.

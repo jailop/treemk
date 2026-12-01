@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "treemk/markdown.hpp"
+#include "treemk/prerender.hpp"
 #include "treemk/tables.hpp"
 #include "ui/editor/Layout.hpp"
 #include "ui/editor/TextBuffer.hpp"
@@ -82,6 +83,10 @@ public:
         Refresh();
     }
     bool sourceMode() const { return m_sourceMode; }
+    // Pre-render pipeline locations (plan S5/D2): cache dir + tool dir.
+    // Empty toolDir => no node available => formulas stay raw text.
+    void setPrerenderPaths(const wxString& cacheRoot,
+                           const wxString& toolDir);
     // Public drop entry (used by the file drop target).
     void dropFiles(const std::vector<wxString>& paths);
 
@@ -95,6 +100,8 @@ private:
         bool imageLine = false;
         wxString imagePath;   // resolved absolute file (empty = not found)
         wxSize imageSize;     // displayed size (px) for image lines
+        int diagram = -1;     // index into m_diagrams (block $$ / mermaid);
+                              // -2 = hidden continuation line of a diagram
     };
 
     struct TableColumn {
@@ -107,12 +114,23 @@ private:
         int totalWidth = 0;
     };
 
+    // A pre-rendered TeX block or Mermaid diagram occupying whole lines.
+    struct Diagram {
+        core::prerender::Kind kind;
+        std::string source;
+        bool display = true;
+        std::size_t startLine = 0;
+        std::size_t endLine = 0;
+        std::string key;
+    };
+
     void relayout();
     bool wrapNeedsFull(const std::vector<std::uint64_t>& oldHashes,
                        const std::vector<std::uint64_t>& newHashes,
                        std::vector<std::size_t>& changed) const;
     void recomputeFenceState();
     void detectBlocks();
+    void detectDiagrams();
     void computeTableGeometry(RenderedTable& t) const;
     int tableXForPos(const LineMetrics& lm, std::size_t line,
                      std::size_t byte) const;
@@ -180,6 +198,9 @@ private:
     void pasteImage();
     void pollImages(wxTimerEvent& event);
     void requestImageLoad(const wxString& path);
+    void requestPrerender(const Diagram& d);
+    void renderPending();
+
     void onScroll(wxScrollEvent& event);
     void onSetFocus(wxFocusEvent& event);
     void onKillFocus(wxFocusEvent& event);
@@ -244,11 +265,17 @@ private:
         bool failed = false;
     };
     std::vector<RenderedTable> m_tables;
+    std::vector<Diagram> m_diagrams;
+    int m_diagPollTick = 0;
+    std::string m_cacheRoot;   // <configdir>/prerender
+    std::string m_toolDir;     // prerender tool dir ("" = unavailable)
     std::unordered_map<std::string, ImageEntry> m_images;
     std::unordered_set<std::string> m_pendingImages;
     std::shared_ptr<std::atomic<bool>> m_alive;
     std::shared_ptr<ImageBag> m_imageBag;
     void drawTableLine(wxDC& dc, const LineMetrics& lm, int acc);
+    void drawDiagramLine(wxDC& dc, const LineMetrics& lm, int acc,
+                         int availWidth);
     void drawImageLine(wxDC& dc, const LineMetrics& lm, int acc,
                        int availWidth);
     static bool isWordChar(char c);

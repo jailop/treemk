@@ -18,4 +18,5 @@ target_sources(treemk_core PRIVATE src/fuzzy.cpp)
 target_sources(treemk_core PRIVATE src/search.cpp)
 target_sources(treemk_core PRIVATE src/history.cpp)
 target_sources(treemk_core PRIVATE src/images.cpp)
-target_sources(treemk_core PRIVATE src/tables.cpp)
+target_sources(treemk_core PRIVATE src/tables.cpp
+  src/prerender.cpp)
