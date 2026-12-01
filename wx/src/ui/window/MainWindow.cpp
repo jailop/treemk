@@ -1,0 +1,967 @@
+#include "ui/window/MainWindow.hpp"
+
+#include <wx/aboutdlg.h>
+#include <wx/aui/aui.h>
+#include <wx/config.h>
+#include <wx/dir.h>
+#include <wx/choicdlg.h>
+#include <wx/filedlg.h>
+#include <wx/fswatcher.h>
+#include <filesystem>
+#include <wx/regex.h>
+#include <wx/stdpaths.h>
+
+#include "app/AppContext.hpp"
+#include "ui/tree/FileTreePanel.hpp"
+#include "ui/panels/OutlinePanel.hpp"
+#include "ui/dialogs/SettingsDialog.hpp"
+#include "treemk/settings.hpp"
+#include "treemk/fileutils.hpp"
+#include "treemk/links.hpp"
+#include "treemk/search.hpp"
+#include "treemk/markdown.hpp"
+
+namespace treemk::ui {
+namespace fs = std::filesystem;
+namespace {
+
+wxAuiNotebook* g_book = nullptr;
+
+std::string toStd(const wxString& s) {
+    return s.ToUTF8().data();
+}
+
+long long fileMTime(const wxString& path) {
+    const wxDateTime dt = wxFileName(path).GetModificationTime();
+    return dt.IsValid() ? static_cast<long long>(dt.GetTicks()) : 0;
+}
+
+}  // namespace
+
+MainWindow::MainWindow(treemk::app::AppContext& ctx)
+    : wxFrame(nullptr, wxID_ANY, "TreeMk", wxDefaultPosition, {1100, 720}),
+      m_ctx(ctx) {
+    m_aui.SetManagedWindow(this);
+    wxMenuBar* bar = new wxMenuBar();
+    wxMenu* file = new wxMenu();
+    file->Append(wxID_NEW, "&New\tCtrl-N");
+    file->Append(wxID_OPEN, "&Open...\tCtrl-O");
+    file->AppendSeparator();
+    file->Append(wxID_SAVE, "&Save\tCtrl-S");
+    file->Append(wxID_SAVEAS, "Save &As...\tCtrl-Shift-S");
+    file->AppendSeparator();
+    file->Append(wxID_OPEN + 10, "Open Folder...\tCtrl-Shift-O");
+    file->Append(wxID_OPEN + 11, "Quick Open...\tCtrl-P");
+    file->AppendSeparator();
+    m_history.UseMenu(file);
+    m_history.AddFilesToMenu();
+    file->AppendSeparator();
+    file->Append(wxID_BACKWARD, "&Back\tAlt-Left");
+    file->Append(wxID_FORWARD, "&Forward\tAlt-Right");
+    file->AppendSeparator();
+    m_recentFoldersMenu = new wxMenu();
+    file->AppendSubMenu(m_recentFoldersMenu, "Recent &Folders");
+    file->AppendSeparator();
+    file->Append(wxID_EXIT, "&Quit\tCtrl-Q");
+    bar->Append(file, "&File");
+    wxMenu* edit = new wxMenu();
+    edit->Append(wxID_FIND, "&Find\tCtrl-F");
+    edit->Append(wxID_REPLACE, "Find &Previous\tCtrl-Shift-F");
+    edit->Append(wxID_PREFERENCES, "Find &Next\tCtrl-G");
+    edit->AppendSeparator();
+    edit->Append(wxID_FIND + 10, "Search in Workspace...\tCtrl-Shift-H");
+    edit->Append(wxID_PREFERENCES + 10, "Settings...\tCtrl-Comma");
+    bar->Append(edit, "&Edit");
+    wxMenu* view = new wxMenu();
+    view->Append(wxID_PREFERENCES + 2, "&Outline Panel");
+    wxMenu* theme = new wxMenu();
+    theme->AppendRadioItem(wxID_PREFERENCES + 3, "Theme: System");
+    theme->AppendRadioItem(wxID_PREFERENCES + 4, "Theme: Light");
+    theme->AppendRadioItem(wxID_PREFERENCES + 5, "Theme: Dark");
+    theme->AppendRadioItem(wxID_PREFERENCES + 6, "Theme: Sepia");
+    view->AppendSubMenu(theme, "Appearance");
+    bar->Append(view, "&View");
+    wxMenu* help = new wxMenu();
+    help->Append(wxID_ABOUT, "&About");
+    bar->Append(help, "&Help");
+    SetMenuBar(bar);
+    CreateStatusBar(1);
+
+    m_notebook = new wxAuiNotebook(
+        this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+        wxAUI_NB_TOP | wxAUI_NB_TAB_MOVE | wxAUI_NB_CLOSE_ON_ACTIVE_TAB |
+            wxAUI_NB_SCROLL_BUTTONS | wxAUI_NB_TAB_EXTERNAL_MOVE);
+    g_book = m_notebook;
+
+    m_tree = new FileTreePanel(this, m_ctx);
+    m_tree->Bind(TREEMK_EVT_TREE_OPEN, &MainWindow::onTreeOpen, this);
+    m_aui.AddPane(m_notebook, wxAuiPaneInfo().CenterPane());
+    m_outline = new OutlinePanel(this);
+    m_outline->Bind(TREEMK_EVT_OUTLINE_JUMP, &MainWindow::onOutlineJump, this);
+    m_aui.AddPane(m_outline, wxAuiPaneInfo()
+                             .Right()
+                             .Caption("Outline")
+                             .BestSize({230, -1})
+                             .MinSize({150, 100})
+                             .Layer(1));
+    m_aui.AddPane(m_tree, wxAuiPaneInfo()
+                             .Left()
+                             .Caption("Workspace")
+                             .BestSize({280, -1})
+                             .MinSize({180, 120})
+                             .Layer(1));
+    m_aui.Update();
+
+    Bind(wxEVT_MENU, &MainWindow::onNew, this, wxID_NEW);
+    Bind(wxEVT_MENU, &MainWindow::onOpen, this, wxID_OPEN);
+    Bind(wxEVT_MENU, &MainWindow::onOpenFolder, this, wxID_OPEN + 10);
+    Bind(wxEVT_MENU, &MainWindow::onQuickOpen, this, wxID_OPEN + 11);
+    Bind(wxEVT_MENU, &MainWindow::onBack, this, wxID_BACKWARD);
+    Bind(wxEVT_MENU, &MainWindow::onForward, this, wxID_FORWARD);
+    Bind(wxEVT_MENU, &MainWindow::onSave, this, wxID_SAVE);
+    Bind(wxEVT_MENU, &MainWindow::onSaveAs, this, wxID_SAVEAS);
+    Bind(wxEVT_MENU, &MainWindow::onQuit, this, wxID_EXIT);
+    Bind(wxEVT_MENU, &MainWindow::onFind, this, wxID_FIND);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { showFindBar(); runFind(true); }, wxID_REPLACE);
+    Bind(wxEVT_MENU, &MainWindow::onFindNext, this, wxID_PREFERENCES);
+    Bind(wxEVT_MENU, &MainWindow::onSearchWorkspace, this, wxID_FIND + 10);
+    Bind(wxEVT_MENU, &MainWindow::onToggleOutline, this, wxID_PREFERENCES + 2);
+    Bind(wxEVT_MENU, &MainWindow::onSettings, this, wxID_PREFERENCES + 10);
+    Bind(wxEVT_MENU, &MainWindow::onThemeChoice, this, wxID_PREFERENCES + 3,
+         wxID_PREFERENCES + 6);
+    Bind(wxEVT_MENU, &MainWindow::onRecent, this, wxID_FILE1, wxID_FILE9);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             wxAboutDialogInfo info;
+             info.SetName("TreeMk");
+             info.SetVersion(TREEMK_VERSION);
+             info.SetDescription("Markdown editor (wxWidgets)");
+             wxAboutBox(info);
+         },
+         wxID_ABOUT);
+    Bind(wxEVT_SIZE, [this](wxSizeEvent& e) {
+        if (m_findBar && m_findBar->IsShown()) {
+            const wxSize sz = GetClientSize();
+            m_findBar->SetSize(0, sz.y - 36, sz.x, 36);
+        }
+        e.Skip();
+    });
+    Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainWindow::onCloseBook, this);
+    Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, &MainWindow::onPageChanged, this);
+    Bind(wxEVT_CLOSE_WINDOW,
+         [this](wxCloseEvent& event) {
+             for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+                 MarkdownView* v = static_cast<MarkdownView*>(
+                     m_notebook->GetPage(i));
+                 if (v && v->isModified() && !confirmDiscard(v)) {
+                     event.Veto();
+                     return;
+                 }
+             }
+             m_quitting = true;
+             saveSession();
+             m_history.Save(*wxConfigBase::Get());
+             event.Skip();
+         });
+
+    m_history.Load(*wxConfigBase::Get());
+    Bind(wxEVT_TIMER, &MainWindow::checkExternalChanges, this);
+    m_pollTimer.SetOwner(this, 1);
+    m_pollTimer.Start(2000);
+
+    Centre();
+    wxString lastFolder = m_ctx.settings().get(
+        std::string(core::settings::recentFolders) + "/last",
+        std::string_view{});
+    if (!lastFolder.empty() && wxFileName::DirExists(lastFolder)) {
+        m_tree->setRoot(lastFolder);
+    }
+    rebuildRecentFoldersMenu();
+    restoreSession();
+    if (m_notebook->GetPageCount() == 0) {
+        newTab();
+    }
+    updateTitle();
+}
+
+treemk::ui::ThemeTokens MainWindow::themeTokens() const {
+    const wxString mode = m_ctx.settings().get(
+        core::settings::appTheme, core::settings::defAppTheme);
+    if (mode == "dark") {
+        return ThemeTokens::dark();
+    }
+    if (mode == "sepia") {
+        return ThemeTokens::sepia();
+    }
+    if (mode == "system") {
+        return wxSystemSettings::GetAppearance().IsDark()
+                   ? ThemeTokens::dark()
+                   : ThemeTokens::light();
+    }
+    return ThemeTokens::light();
+}
+
+MarkdownView* MainWindow::active() const {
+    return static_cast<MarkdownView*>(m_notebook->GetCurrentPage());
+}
+
+void MainWindow::newTab() {
+    MarkdownView* view = new MarkdownView(m_notebook, themeTokens());
+    applyOptions(view);
+    view->Bind(TREEMK_EVT_EDIT,
+               [this, view](wxCommandEvent&) { markDirty(view); });
+    bindLinkEvents(view);
+    m_notebook->AddPage(view, "Untitled", true);
+}
+
+void MainWindow::markDirty(MarkdownView* view) {
+    refreshTabTitle(view);
+    updateTitle();
+    if (view == active()) {
+        refreshOutline();
+    }
+}
+
+void MainWindow::refreshTabTitle(MarkdownView* view) {
+    const size_t page = m_notebook->GetPageIndex(view);
+    if (page == wxNOT_FOUND) {
+        return;
+    }
+    wxString title = view->filePath().empty()
+                         ? "Untitled"
+                         : wxFileName(view->filePath()).GetFullName();
+    if (view->isModified()) {
+        title += " *";
+    }
+    m_notebook->SetPageText(page, title);
+}
+
+void MainWindow::updateTitle() {
+    MarkdownView* view = active();
+    if (!view) {
+        SetTitle("TreeMk");
+        return;
+    }
+    SetTitle((view->filePath().empty() ? "Untitled" : view->filePath()) +
+             (view->isModified() ? " *" : "") + " — TreeMk");
+}
+
+void MainWindow::rebuildRecentFoldersMenu() {
+    if (!m_recentFoldersMenu) {
+        return;
+    }
+    while (m_recentFoldersMenu->GetMenuItemCount() > 0) {
+        wxMenuItem* old = m_recentFoldersMenu->FindItemByPosition(0);
+        m_recentFoldersMenu->Delete(old);
+    }
+    const wxString list = m_ctx.settings().get(
+        std::string(core::settings::recentFolders), std::string_view{});
+    int id = wxID_OPEN + 20;
+    if (list.empty()) {
+        wxMenuItem* empty =
+            m_recentFoldersMenu->Append(id, "(empty)");
+        empty->Enable(false);
+        return;
+    }
+    for (const wxString& f : wxSplit(list, '|')) {
+        if (!f.empty()) {
+            m_recentFoldersMenu->Append(id++, f);
+        }
+    }
+    Bind(wxEVT_MENU, &MainWindow::onRecentFolder, this, wxID_OPEN + 20,
+         id - 1);
+}
+
+void MainWindow::onRecentFolder(wxCommandEvent& event) {
+    if (!m_recentFoldersMenu) {
+        return;
+    }
+    wxMenuItem* item = m_recentFoldersMenu->FindItem(event.GetId());
+    if (!item || !item->IsEnabled()) {
+        return;
+    }
+    const wxString path = item->GetItemLabelText();
+    if (wxFileName::DirExists(path)) {
+        m_tree->setRoot(path);
+    } else {
+        SetStatusText("Folder not found: " + path, 3);
+    }
+}
+
+void MainWindow::pushHistory(MarkdownView* view, const wxString& path) {
+    if (m_navigating || path.empty()) {
+        return;
+    }
+    m_nav[view->GetId()].push(path.ToUTF8().data());
+}
+
+bool MainWindow::openInActiveTab(const wxString& path) {
+    MarkdownView* view = active();
+    if (!view) {
+        return false;
+    }
+    bool bom = false;
+    std::string err;
+    auto content = core::readTextFile(toStd(path), &bom, &err);
+    if (!content.has_value()) {
+        wxMessageBox("Cannot open file: " + path + "\n" +
+                         wxString::FromUTF8(err),
+                     "TreeMk", wxOK | wxICON_ERROR);
+        return false;
+    }
+    view->loadText(*content, bom);
+    view->setFilePath(path);
+    m_externalMTime[view->GetId()] = fileMTime(path);
+    const size_t page = m_notebook->GetPageIndex(view);
+    if (page != wxNOT_FOUND) {
+        m_notebook->SetPageText(page, wxFileName(path).GetFullName());
+    }
+    updateTitle();
+    return true;
+}
+
+void MainWindow::navigate(bool backwards) {
+    MarkdownView* view = active();
+    if (!view) {
+        return;
+    }
+    auto& hist = m_nav[view->GetId()];
+    auto target = backwards ? hist.peekBack() : hist.peekForward();
+    if (!target.has_value()) {
+        return;
+    }
+    if (view->isModified() && !confirmDiscard(view)) {
+        return;
+    }
+    m_navigating = true;
+    const bool ok = openInActiveTab(wxString::FromUTF8(*target));
+    if (ok) {
+        if (backwards) {
+            hist.back();
+        } else {
+            hist.forward();
+        }
+    }
+    m_navigating = false;
+}
+
+void MainWindow::onBack(wxCommandEvent&) {
+    navigate(true);
+}
+
+void MainWindow::onForward(wxCommandEvent&) {
+    navigate(false);
+}
+
+void MainWindow::bindLinkEvents(MarkdownView* view) {
+    view->Bind(TREEMK_EVT_LINK, [this, view](wxCommandEvent& ev) {
+        onLink(view, ev.GetString(), ev.GetInt());
+    });
+}
+
+void MainWindow::onLink(MarkdownView* view, const wxString& rawTarget,
+                        int kind) {
+    namespace L = core::links;
+    const std::string current = toStd(view->filePath());
+    core::links::ResolveOptions ropts;
+    ropts.searchDepth = m_ctx.settings().get(core::settings::linkSearchDepth,
+                                             core::settings::defLinkSearchDepth);
+    ropts.enforceHomeBoundary = true;
+    ropts.homeDir = wxGetHomeDir().ToUTF8().data();
+
+    auto hit = static_cast<core::LinkAtPos::Kind>(kind);
+    if (hit == core::LinkAtPos::Kind::External) {
+        if (!wxLaunchDefaultBrowser(rawTarget)) {
+            SetStatusText("Cannot open browser for " + rawTarget, 3);
+        }
+        return;
+    }
+    if (current.empty()) {
+        SetStatusText("Save the document before following links", 3);
+        return;
+    }
+
+    std::string target = rawTarget.ToUTF8().data();
+    if (!target.empty() && target[0] == '!') {
+        target.erase(0, 1);  // inclusion marker: edit the included file
+    }
+
+    const auto anchor = L::parseLinkTarget(target);
+    const std::string filePart = anchor.file.empty() && !anchor.internalOnly
+                                     ? target
+                                     : anchor.file;
+
+    std::optional<std::string> resolved =
+        hit == core::LinkAtPos::Kind::Wiki
+            ? L::resolveWikiTarget(target, current, ropts)
+            : L::resolveRelativeFirst(target, current, ropts);
+
+    if (resolved.has_value()) {
+        openFile(wxString::FromUTF8(*resolved));
+        if (!anchor.anchor.empty() && active()) {
+            active()->jumpToHeading(anchor.anchor);
+        }
+        return;
+    }
+
+    if (hit == core::LinkAtPos::Kind::Image) {
+        SetStatusText("Image not found: " + rawTarget, 3);
+        return;
+    }
+
+    // create-on-missing (links.md §4)
+    fs::path currentPath(current);
+    std::string createPath =
+        (currentPath.parent_path() /
+         (filePart.empty() ? target : filePart))
+            .lexically_normal()
+            .string();
+    if (fs::path(createPath).extension().empty()) {
+        createPath += ".md";
+    }
+    const wxString shown = wxString::FromUTF8(createPath);
+    if (wxMessageBox("The file " + wxFileName(createPath).GetFullName() +
+                         " does not exist. Create it?",
+                     "Create File", wxYES_NO | wxICON_QUESTION) != wxYES) {
+        return;
+    }
+    auto r = core::createFileWithDirectories(
+        createPath, L::initialFileContent(target, createPath));
+    if (!r.success) {
+        SetStatusText(wxString::FromUTF8(r.error), 3);
+        return;
+    }
+    openFile(shown);
+    if (!anchor.anchor.empty() && active()) {
+        active()->jumpToHeading(anchor.anchor);
+    }
+}
+
+void MainWindow::applyOptions(MarkdownView* view) {
+    auto& st = m_ctx.settings();
+    view->setOptions(st.get(core::settings::autoIndent,
+                           core::settings::defAutoIndent),
+                     st.get(core::settings::autoCloseBrackets,
+                            core::settings::defAutoCloseBrackets));
+    const wxString face =
+        st.get(core::settings::font, std::string_view{});
+    const int size = st.get(core::settings::fontSize,
+                            core::settings::defFontSize);
+    ThemeTokens t = themeTokens();
+    view->setFonts(ThemeTokens::makeBody(size, face), [&] {
+        wxFont mono = t.monoFont;
+        mono.SetPointSize(std::max(6, size));
+        return mono;
+    }());
+}
+
+void MainWindow::onToggleOutline(wxCommandEvent&) {
+    if (!m_outline) {
+        return;
+    }
+    wxAuiPaneInfo& pane = m_aui.GetPane(m_outline);
+    pane.Show(!pane.IsOk() || !pane.IsShown());
+    m_aui.Update();
+}
+
+void MainWindow::onTreeOpen(wxCommandEvent& event) {
+    openFile(event.GetString());
+}
+
+void MainWindow::onThemeChoice(wxCommandEvent& event) {
+    const char* mode =
+        event.GetId() == wxID_PREFERENCES + 3 ? "system"
+        : event.GetId() == wxID_PREFERENCES + 4 ? "light"
+        : event.GetId() == wxID_PREFERENCES + 5 ? "dark"
+                                                : "sepia";
+    m_ctx.settings().set(std::string(core::settings::appTheme), mode);
+    m_ctx.settings().flush();
+    const ThemeTokens tokens = themeTokens();
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (v) {
+            v->setTheme(tokens);
+        }
+    }
+    SetBackgroundColour(tokens.background);
+    if (m_outline) {
+        m_outline->refreshFromView();
+    }
+}
+
+void MainWindow::onSettings(wxCommandEvent&) {
+    SettingsDialog dlg(this, m_ctx);
+    if (dlg.ShowModal() != wxID_OK) {
+        return;
+    }
+    if (dlg.themeOrFontChanged()) {
+        const ThemeTokens tokens = themeTokens();
+        for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+            MarkdownView* v =
+                static_cast<MarkdownView*>(m_notebook->GetPage(i));
+            if (v) {
+                v->setTheme(tokens);
+                applyOptions(v);
+            }
+        }
+        if (m_outline) {
+            m_outline->refreshFromView();
+        }
+    } else {
+        for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+            MarkdownView* v =
+                static_cast<MarkdownView*>(m_notebook->GetPage(i));
+            if (v) {
+                applyOptions(v);
+            }
+        }
+    }
+}
+
+void MainWindow::refreshOutline() {
+    if (m_outline) {
+        m_outline->setView(active());
+    }
+}
+
+void MainWindow::onOutlineJump(wxCommandEvent& event) {
+    MarkdownView* view = active();
+    if (view) {
+        view->gotoLine(static_cast<std::size_t>(event.GetInt()));
+        view->SetFocus();
+    }
+}
+
+void MainWindow::onOpenFolder(wxCommandEvent&) {
+    wxDirDialog dlg(this, "Open workspace folder",
+                    m_tree ? m_tree->root() : wxGetHomeDir());
+    if (dlg.ShowModal() == wxID_OK) {
+        m_tree->setRoot(dlg.GetPath());
+        auto& st = m_ctx.settings();
+        st.set(std::string(core::settings::recentFolders) + "/last",
+               dlg.GetPath().ToUTF8().data());
+        wxString list = st.get(std::string(core::settings::recentFolders),
+                               std::string_view{});
+        wxArrayString items = list.empty()
+                                  ? wxArrayString()
+                                  : wxSplit(list, '|');
+        items.Remove(dlg.GetPath());
+        items.Insert(dlg.GetPath(), 0);
+        while (items.size() > 8) {
+            items.RemoveAt(items.size() - 1);
+        }
+        wxString joined;
+        for (const wxString& f : items) {
+            if (!joined.empty()) {
+                joined += "|";
+            }
+            joined += f;
+        }
+        st.set(std::string(core::settings::recentFolders),
+               joined.ToUTF8().data());
+        st.flush();
+        rebuildRecentFoldersMenu();
+    }
+}
+
+void MainWindow::onQuickOpen(wxCommandEvent&) {
+    if (!m_tree || m_tree->root().empty()) {
+        SetStatusText("Open a folder first (File > Open Folder)", 3);
+        return;
+    }
+    wxTextEntryDialog ask(this, "File name (fuzzy match):", "Quick Open");
+    if (ask.ShowModal() != wxID_OK || ask.GetValue().empty()) {
+        return;
+    }
+    auto hits = m_tree->findFiles(ask.GetValue().ToUTF8().data(), 30);
+    if (hits.empty()) {
+        SetStatusText("No matches", 3);
+        return;
+    }
+    wxArrayString choices;
+    for (const wxString& h : hits) {
+        wxFileName fn(h);
+        choices.Add(fn.GetFullName() + "  [" +
+                    [&] { wxFileName r(h); r.MakeRelativeTo(m_tree->root());
+                          return r.GetFullPath(); }() + "]");
+    }
+    wxSingleChoiceDialog pick(this, "Open file:", "Quick Open", choices);
+    if (pick.ShowModal() == wxID_OK) {
+        openFile(pick.GetStringSelection());
+    }
+}
+
+void MainWindow::onPageChanged(wxAuiNotebookEvent&) {
+    updateTitle();
+    refreshOutline();
+}
+
+void MainWindow::onCloseBook(wxAuiNotebookEvent& event) {
+    MarkdownView* view = static_cast<MarkdownView*>(
+        m_notebook->GetPage(event.GetSelection()));
+    if (view && view->isModified() && !confirmDiscard(view)) {
+        event.Veto();
+        return;
+    }
+    m_externalMTime.erase(view->GetId());
+    m_nav.erase(view->GetId());
+}
+
+bool MainWindow::confirmDiscard(MarkdownView* view) {
+    return wxMessageBox(
+               "Discard unsaved changes in " +
+                   (view->filePath().empty() ? wxString("Untitled")
+                                             : view->filePath()) +
+                   "?",
+               "TreeMk", wxYES_NO | wxICON_QUESTION) == wxYES;
+}
+
+bool MainWindow::saveView(MarkdownView* view, bool forcePrompt) {
+    wxString path = view->filePath();
+    if (path.empty() || forcePrompt) {
+        wxFileDialog dlg(this, "Save", wxFileName(path).GetPath(),
+                         path.empty() ? "untitled.md" : wxFileName(path).GetFullName(),
+                         "Markdown files (*.md)|*.md|All files (*.*)|*.*",
+                         wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+        if (dlg.ShowModal() == wxID_CANCEL) {
+            return false;
+        }
+        path = dlg.GetPath();
+    }
+    if (!view->saveFile(path)) {
+        wxMessageBox("Cannot write file: " + path, "TreeMk",
+                     wxOK | wxICON_ERROR);
+        return false;
+    }
+    m_externalMTime[view->GetId()] = fileMTime(path);
+    addRecent(path);
+    refreshTabTitle(view);
+    updateTitle();
+    SetStatusText("Saved " + path, 3);
+    return true;
+}
+
+void MainWindow::openFile(const wxString& path, bool newTab) {
+    // Already open? focus it.
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (v && v->filePath() == path) {
+            m_notebook->SetSelection(i);
+            pushHistory(v, path);
+            return;
+        }
+    }
+    bool bom = false;
+    std::string err;
+    auto content = core::readTextFile(toStd(path), &bom, &err);
+    if (!content.has_value()) {
+        wxMessageBox("Cannot open file: " + path + "\n" +
+                         wxString::FromUTF8(err),
+                     "TreeMk", wxOK | wxICON_ERROR);
+        return;
+    }
+    MarkdownView* view = new MarkdownView(m_notebook, themeTokens());
+    applyOptions(view);
+    view->Bind(TREEMK_EVT_EDIT,
+               [this, view](wxCommandEvent&) { markDirty(view); });
+    bindLinkEvents(view);
+    if (!newTab) {
+        delete active();
+        view->loadText(*content, bom);
+        view->setFilePath(path);
+        m_notebook->InsertPage(m_notebook->GetSelection(), view,
+                               wxFileName(path).GetFullName(), true);
+    } else {
+        view->loadText(*content, bom);
+        view->setFilePath(path);
+        m_notebook->AddPage(view, wxFileName(path).GetFullName(), true);
+    }
+    m_externalMTime[view->GetId()] = fileMTime(path);
+    addRecent(path);
+    pushHistory(view, path);
+    updateTitle();
+}
+
+void MainWindow::onNew(wxCommandEvent&) {
+    newTab();
+    updateTitle();
+}
+
+void MainWindow::onOpen(wxCommandEvent&) {
+    wxFileDialog dlg(this, "Open", "", "",
+                     "Markdown files (*.md)|*.md|All files (*.*)|*.*",
+                     wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (dlg.ShowModal() != wxID_CANCEL) {
+        if (active() && active()->filePath().empty() &&
+            !active()->isModified()) {
+            openFile(dlg.GetPath(), false);
+        } else {
+            openFile(dlg.GetPath());
+        }
+    }
+}
+
+void MainWindow::onSave(wxCommandEvent&) {
+    if (MarkdownView* view = active()) {
+        saveView(view, false);
+    }
+}
+
+void MainWindow::onSaveAs(wxCommandEvent&) {
+    if (MarkdownView* view = active()) {
+        saveView(view, true);
+    }
+}
+
+void MainWindow::onQuit(wxCommandEvent&) {
+    if (m_quitting) {
+        return;
+    }
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (v && v->isModified() && !confirmDiscard(v)) {
+            return;
+        }
+    }
+    m_quitting = true;
+    saveSession();
+    m_history.Save(*wxConfigBase::Get());
+    Destroy();
+}
+
+void MainWindow::showFindBar() {
+    if (!m_findBar) {
+        m_findBar = new wxPanel(this, wxID_ANY, wxDefaultPosition,
+                                wxDefaultSize, wxBORDER_SIMPLE);
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        row->Add(new wxStaticText(m_findBar, wxID_ANY, " Find: "), 0,
+                 wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
+        m_findEdit = new wxTextCtrl(m_findBar, wxID_ANY, "", wxDefaultPosition,
+                                    {260, -1}, wxTE_PROCESS_ENTER);
+        row->Add(m_findEdit, 0, wxALL, 4);
+        auto* prev = new wxButton(m_findBar, wxID_ANY, "<<",
+                                  wxDefaultPosition, {32, -1});
+        auto* next = new wxButton(m_findBar, wxID_ANY, ">>",
+                                  wxDefaultPosition, {32, -1});
+        row->Add(prev, 0, wxALL, 2);
+        row->Add(next, 0, wxALL, 2);
+        m_findLabel = new wxStaticText(m_findBar, wxID_ANY, "");
+        row->Add(m_findLabel, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+        m_findBar->SetSizer(row);
+        prev->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runFind(true); });
+        next->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runFind(false); });
+        m_findEdit->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
+            MarkdownView* view = active();
+            if (!view) {
+                return;
+            }
+            m_lastFind = m_findEdit->GetValue();
+            view->setQuery(m_lastFind);
+            m_findLabel->SetLabel(m_lastFind.empty()
+                                      ? ""
+                                      : wxString::Format("%zu matches",
+                                                          view->matchCount()));
+        });
+        m_findEdit->Bind(wxEVT_TEXT_ENTER,
+                         [this](wxCommandEvent&) { runFind(false); });
+        m_findEdit->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+            if (e.GetKeyCode() == WXK_ESCAPE) {
+                hideFindBar();
+            } else {
+                e.Skip();
+            }
+        });
+    }
+    const wxSize sz = GetClientSize();
+    m_findBar->SetSize(0, sz.y - 36, sz.x, 36);
+    m_findBar->Show();
+    m_findBar->Raise();
+    m_findEdit->SetFocus();
+    m_findEdit->SelectAll();
+}
+
+void MainWindow::hideFindBar() {
+    if (m_findBar && m_findBar->IsShown()) {
+        m_findBar->Hide();
+        if (MarkdownView* view = active()) {
+            view->clearSearch();
+            view->SetFocus();
+        }
+    }
+}
+
+void MainWindow::runFind(bool backwards) {
+    MarkdownView* view = active();
+    if (!view || !m_findEdit) {
+        return;
+    }
+    m_lastFind = m_findEdit->GetValue();
+    view->setQuery(m_lastFind);
+    if (m_findLabel) {
+        m_findLabel->SetLabel(
+            wxString::Format("%zu matches", view->matchCount()));
+    }
+    if (!view->gotoMatch(backwards)) {
+        SetStatusText("No matches", 2);
+    }
+}
+
+void MainWindow::onSearchWorkspace(wxCommandEvent&) {
+    if (!m_tree || m_tree->root().empty()) {
+        SetStatusText("Open a folder first (File > Open Folder)", 3);
+        return;
+    }
+    wxTextEntryDialog ask(this, "Search all markdown files (regex ok):",
+                          "Search Workspace");
+    if (ask.ShowModal() != wxID_OK || ask.GetValue().empty()) {
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> docs;
+    std::error_code ec;
+    int count = 0;
+    for (fs::recursive_directory_iterator
+             it(m_tree->root().ToUTF8().data(),
+                fs::directory_options::skip_permission_denied, ec),
+             end;
+         !ec && it != end && count < 2000; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        const std::string p = it->path().string();
+        if (!core::isMarkdownFile(p)) {
+            continue;
+        }
+        auto text = core::readTextFile(p);
+        if (text.has_value()) {
+            docs.emplace_back(p, std::move(*text));
+            ++count;
+        }
+    }
+    core::search::SearchOptions o;
+    o.regex = true;  // falls back gracefully: invalid regex => no hits
+    auto hits = core::search::searchDocuments(docs, ask.GetValue().ToUTF8().data(), o);
+    if (hits.empty()) {
+        o.regex = false;
+        hits = core::search::searchDocuments(docs, ask.GetValue().ToUTF8().data(), o);
+    }
+    if (hits.empty()) {
+        wxMessageBox("No matches", "Search Workspace");
+        return;
+    }
+    wxArrayString rows;
+    for (const auto& h : hits) {
+        rows.Add(wxString::FromUTF8(wxFileName(h.path).GetFullName()) +
+                 ":" + wxString::Format("%zu", h.line + 1) + "  " +
+                 wxString::FromUTF8(h.snippet));
+        if (rows.size() >= 200) {
+            break;
+        }
+    }
+    wxSingleChoiceDialog pick(this, "Matches (first 200):",
+                              "Search Workspace", rows);
+    if (pick.ShowModal() == wxID_OK) {
+        const auto& h = hits[pick.GetSelection()];
+        openFile(wxString::FromUTF8(h.path));
+        if (MarkdownView* v = active()) {
+            v->gotoLine(h.line, h.column);
+        }
+    }
+}
+
+void MainWindow::onFind(wxCommandEvent&) {
+    showFindBar();
+}
+
+void MainWindow::onFindNext(wxCommandEvent&) {
+    showFindBar();
+    runFind(false);
+}
+
+void MainWindow::onRecent(wxCommandEvent& event) {
+    const size_t idx = static_cast<size_t>(event.GetId() - wxID_FILE1);
+    if (idx < m_history.GetCount()) {
+        openFile(m_history.GetHistoryFile(idx));
+    }
+}
+
+void MainWindow::addRecent(const wxString& path) {
+    m_history.AddFileToHistory(path);  // dedupes + moves to front internally
+}
+
+// ---------- session ----------
+
+void MainWindow::saveSession() {
+    wxConfigBase* cfg = wxConfigBase::Get();
+    cfg->Write("/session/openFiles", wxString());  // clear
+    wxString files;
+    int activeIdx = static_cast<int>(m_notebook->GetSelection());
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (v && !v->filePath().empty()) {
+            if (!files.empty()) {
+                files += "|";
+            }
+            files += v->filePath();
+        }
+    }
+    cfg->Write("/session/openFiles", files);
+    cfg->Write("/session/activeTab", activeIdx);
+}
+
+void MainWindow::restoreSession() {
+    if (!m_ctx.settings().get(core::settings::restoreSession,
+                              core::settings::defRestoreSession)) {
+        return;
+    }
+    wxConfigBase* cfg = wxConfigBase::Get();
+    wxString files;
+    if (cfg->Read("/session/openFiles", &files) && !files.empty()) {
+        const wxArrayString paths = wxSplit(files, '|');
+        int activeIdx = 0;
+        cfg->Read("/session/activeTab", &activeIdx);
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (wxFileName::FileExists(paths[i])) {
+                openFile(paths[i]);
+            }
+        }
+        if (activeIdx >= 0 && activeIdx < static_cast<int>(
+                                       m_notebook->GetPageCount())) {
+            m_notebook->SetSelection(activeIdx);
+        }
+    }
+}
+
+// ---------- external change poll ----------
+
+void MainWindow::checkExternalChanges(wxTimerEvent&) {
+    for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
+        MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
+        if (!v || v->filePath().empty()) {
+            continue;
+        }
+        const long long now = fileMTime(v->filePath());
+        auto it = m_externalMTime.find(v->GetId());
+        if (it == m_externalMTime.end()) {
+            m_externalMTime[v->GetId()] = now;
+            continue;
+        }
+        if (now != it->second) {
+            it->second = now;
+            const int answer = wxMessageBox(
+                v->filePath() + " changed on disk. Reload?",
+                "TreeMk", wxYES_NO | wxICON_QUESTION);
+            if (answer == wxYES) {
+                bool bom = false;
+                std::string err;
+                auto content = core::readTextFile(toStd(v->filePath()), &bom,
+                                                  &err);
+                if (content.has_value()) {
+                    v->loadText(*content, bom);
+                    refreshTabTitle(v);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace treemk::ui

@@ -1,0 +1,203 @@
+#pragma once
+
+#include <wx/wx.h>
+
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "treemk/markdown.hpp"
+#include "ui/editor/Layout.hpp"
+#include "ui/editor/TextBuffer.hpp"
+#include "ui/theme/ThemeTokens.hpp"
+
+namespace treemk::ui {
+
+wxDECLARE_EVENT(TREEMK_EVT_EDIT, wxCommandEvent);
+wxDECLARE_EVENT(TREEMK_EVT_LINK, wxCommandEvent);  // GetString() = raw target
+
+class WxMeasurer;
+
+// Unified markdown editing widget (plan D1, spiral S1 tier): owner-drawn over
+// TextBuffer + wrapLine. Styled lines (headings, fenced code), caret,
+// selection, scroll, keyboard per docs/specs/keys.md, task toggle per
+// docs/specs/tasks.md. Inline images/tables arrive S3/S4.
+class MarkdownView : public wxControl {
+public:
+    MarkdownView(wxWindow* parent, const ThemeTokens& theme);
+    ~MarkdownView() override;
+
+    void loadText(std::string_view text, bool hadBom = false);
+    const std::string& text() const { return m_buffer.text(); }
+    bool saveFile(const wxString& path);
+    const wxString& filePath() const { return m_path; }
+    void setFilePath(const wxString& path) { m_path = path; }
+    bool isModified() const {
+        return m_modified || m_buffer.revision() != m_savedRevision;
+    }
+    void markSaved() {
+        m_modified = false;
+        m_savedRevision = m_buffer.revision();
+    }
+
+    void setTheme(const ThemeTokens& theme);
+    void setFonts(const wxFont& body, const wxFont& mono);
+    void setOptions(bool autoIndent, bool autoClose) {
+        m_autoIndent = autoIndent;
+        m_autoClose = autoClose;
+    }
+
+    // Live search: setQuery highlights all matches (no caret move);
+    // gotoMatch steps with wrap. findNext does both (dialog path).
+    void setQuery(const wxString& pattern);
+    bool gotoMatch(bool backwards);
+    bool findNext(const wxString& pattern, bool backwards);
+    bool hasSearch() const { return !m_matches.empty(); }
+    std::size_t matchCount() const { return m_matches.size(); }
+    void clearSearch() {
+        m_matches.clear();
+        Refresh();
+    }
+
+
+
+    wxPoint caretPixelForTest() const { return caretPixel(); }
+    void gotoLine(std::size_t line, std::size_t column = 0);
+    // Jump caret to the heading whose slug matches (links.md §1/§6).
+    bool jumpToHeading(const std::string& anchor);
+    void setLinkUnderlines(bool on) { m_linkUnderlines = on; }
+    // Live-preview syntax fading (S3.3 v1): markers of non-active lines are
+    // painted in background color (metrics unchanged); caret/selection line
+    // always reveals them. Ctrl+Shift+M toggles full source mode.
+    void setSourceMode(bool on) {
+        m_sourceMode = on;
+        Refresh();
+    }
+    bool sourceMode() const { return m_sourceMode; }
+
+private:
+    struct LineMetrics {
+        std::vector<VisualLine> visual;
+        int height = 0;
+        std::vector<core::StyledSpan> spans;  // inline styling (line-local)
+    };
+
+    void relayout();
+    bool wrapNeedsFull(const std::vector<std::uint64_t>& oldHashes,
+                       const std::vector<std::uint64_t>& newHashes,
+                       std::vector<std::size_t>& changed) const;
+    void recomputeFenceState();
+    LineStyle styleForLine(std::size_t line) const;
+    int totalHeight() const;
+    int viewportHeight() const;
+    void clampScroll();
+    void syncScrollBar();
+    void ensureCaretVisible();
+    std::size_t posFromXY(wxPoint pt) const;
+    wxPoint caretPixel() const;
+    int lineYOffset(std::size_t line) const;  // doc coords, above line top
+
+    bool hasSelection() const;
+    std::pair<std::size_t, std::size_t> selectionRange() const;
+    void setCaret(std::size_t pos, bool extend);
+    void selectWordAt(std::size_t pos);
+    std::size_t wordStart(std::size_t pos) const;
+    std::size_t wordEnd(std::size_t pos) const;
+    void moveVertical(bool down, bool extend);
+
+    void noteEdit();
+    void insertAtCaret(const std::string& utf8);
+    void deleteSelection();
+    void undo();
+    void redo();
+
+    void onEnter();
+    void onTab(bool shift);
+    bool moveListItem(bool down);
+    void toggleTask();
+    std::size_t caretAfter(const std::string& inserted, std::size_t at) const {
+        return at + inserted.size();
+    }
+    // tasks.md §2–§5
+    void setTaskState(std::size_t line, std::size_t stateStart,
+                      const std::string& newState);
+    void updateAncestors(std::size_t line);
+    void uncheckDirectChildren(std::size_t line);
+    std::size_t parentTaskLine(std::size_t line) const;
+    std::vector<std::size_t> directChildTaskLines(std::size_t line) const;
+
+    void doCopy(bool cut);
+    void doPaste();
+
+    void onPaint(wxPaintEvent& event);
+    void onSize(wxSizeEvent& event);
+    void onKeyDown(wxKeyEvent& event);
+    void onChar(wxKeyEvent& event);
+    void onMouseDown(wxMouseEvent& event);
+    void onMouseMotion(wxMouseEvent& event);
+    void onMouseUp(wxMouseEvent& event);
+    void onWheel(wxMouseEvent& event);
+    void onScroll(wxScrollEvent& event);
+    void onSetFocus(wxFocusEvent& event);
+    void onKillFocus(wxFocusEvent& event);
+    void onCaretTimer(wxTimerEvent& event);
+
+    struct Seg {
+        std::size_t start;  // doc byte offset
+        std::size_t length;
+        enum class Kind { Text, Code } kind = Kind::Text;
+    };
+    // Non-text segments on a line (currently inline code); byte ranges.
+    std::vector<Seg> inlineCodeSegments(std::size_t line) const;
+
+    void drawTextRun(wxDC& dc, std::string_view utf8, int y, int x,
+                     const wxFont& font, const wxColour& colour);
+    void drawBlockDecorations(wxDC& dc, std::size_t line, int acc);
+    void drawFindUnderlines(wxDC& dc);
+    void drawSpanColors(wxDC& dc, std::string_view seg,
+                        const LineMetrics& lm, LineStyle style, int vy,
+                        std::size_t segLocalBegin, std::size_t segLocalEnd,
+                        bool revealMarkers) const;
+    void drawLinkUnderlines(wxDC& dc);
+
+    TextBuffer m_buffer;
+    ThemeTokens m_theme;
+    std::unique_ptr<WxMeasurer> m_measurer;
+    std::vector<LineMetrics> m_lines;
+    std::vector<char> m_fenced;  // 0 normal, 1 inside, 2 fence marker line
+    std::vector<std::uint64_t> m_lineHashes;  // per-line text hash, last layout
+    std::vector<unsigned char> m_lineStyles;  // LineStyle at last layout
+
+    std::size_t m_caret = 0;
+    std::size_t m_selAnchor = static_cast<std::size_t>(-1);  // none
+    int m_scrollY = 0;
+    bool m_caretVisible = true;
+    bool m_modified = false;
+    std::uint64_t m_savedRevision = 0;
+    bool m_dragging = false;
+    bool m_hoverLink = false;
+    bool m_sourceMode = false;
+    bool m_hadBom = false;
+    bool m_autoIndent = true;
+    bool m_linkUnderlines = true;
+    struct TaskBox {
+        std::size_t x = 0;  // pixel box start (doc coords, no scroll)
+        int size = 0;
+        char state = ' ';
+    };
+    TaskBox taskBoxAt(std::size_t line) const;  // invalid if not a task
+    bool m_autoClose = true;
+    wxString m_path;
+
+    std::vector<std::pair<std::size_t, std::size_t>> m_matches;
+
+    wxScrollBar* m_scrollBar = nullptr;
+    wxTimer m_caretTimer;
+
+    static bool isWordChar(char c);
+    static bool isUtf8Continuation(unsigned char c);
+    static constexpr std::size_t kNoSel = static_cast<std::size_t>(-1);
+};
+
+}  // namespace treemk::ui

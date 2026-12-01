@@ -1,0 +1,2 @@
+add_library(doctest_with_main INTERFACE)
+target_include_directories(doctest_with_main INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

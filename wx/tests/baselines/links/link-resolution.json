@@ -1,0 +1,32 @@
+{
+  "comment": "Link resolution baselines captured from the Qt app at tag v0.2-final (rules: docs/specs/links.md). Path separators shown POSIX; resolver works with native separators. searchDepth default 2.",
+  "settings": { "linkSearchDepth": 2, "enforceHomeBoundary": true },
+  "cases": [
+    { "name": "exact relative path", "from": "root.md", "link": "sub/subnote.md", "expect": "sub/subnote.md" },
+    { "name": "relative path without extension", "from": "root.md", "link": "sub/subnote", "expect": "sub/subnote.md" },
+    { "name": "markdown extension alias", "from": "root.md", "link": "sub/other.markdown", "expect": "sub/other.markdown" },
+    { "name": "sibling by exact name", "from": "root.md", "link": "note.md", "expect": "note.md" },
+    { "name": "bare name found in sibling dir depth 1", "from": "root.md", "link": "subnote", "expect": "sub/subnote.md" },
+    { "name": "bare name found depth 2", "from": "root.md", "link": "target", "expect": "sub/Nested/target.md" },
+    { "name": "case-insensitive basename match", "from": "root.md", "link": "Note", "expect": "note.md" },
+    { "name": "spaces in folder", "from": "root.md", "link": "Folder With Spaces/deep note.md", "expect": "Folder With Spaces/deep note.md" },
+    { "name": "bare name with spaces depth 1", "from": "root.md", "link": "deep note", "expect": "Folder With Spaces/deep note.md" },
+    { "name": "from inside subdir resolves upward via parent scan", "from": "sub/subnote.md", "link": "note", "expect": "note.md" },
+    { "name": "target beyond search depth is unresolved", "from": "root.md", "link": "target", "searchDepth": 0, "expect": null, "note": "default 1; shown explicitly" },
+    { "name": "outside workspace unresolved (no fallback name match)", "from": "root.md", "link": "does-not-exist", "expect": null },
+    { "name": "anchor only", "from": "root.md", "link": "#section-a", "expect": { "file": "", "anchor": "section-a", "internalOnly": true } },
+    { "name": "file plus anchor", "from": "root.md", "link": "other.md#Section B", "expect": { "file": "other.md", "anchor": "section-b" } },
+    { "name": "anchor slug normalization", "from": "root.md", "link": "other.md#Hello, World!", "expect": { "file": "other.md", "anchor": "hello-world" } },
+    { "name": "wiki link target has no extension", "from": "root.md", "link": "[[subnote]] -> subnote", "expect": "sub/subnote.md" },
+    { "name": "inclusion link resolves like wiki", "from": "root.md", "link": "[[!note]] -> note", "expect": "note.md" },
+    { "name": "image path is literal relative", "from": "root.md", "link": "images/pic.png", "expect": "images/pic.png" }
+  ],
+  "slugs": [
+    { "heading": "Hello World", "slug": "hello-world" },
+    { "heading": "  Spaced   Out  ", "slug": "spaced-out" },
+    { "heading": "Café naïve", "slug": "café-naïve" },
+    { "heading": "Under_scores and-dashes", "slug": "under_scores_and-dashes", "note": "underscore kept, spaces->dash" },
+    { "heading": "!!!", "slug": "" },
+    { "heading": "Version 2.0 (beta)", "slug": "version-20-beta" }
+  ]
+}
