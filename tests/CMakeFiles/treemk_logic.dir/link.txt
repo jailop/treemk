@@ -1,0 +1,2 @@
+/usr/bin/ar qc libtreemk_logic.a CMakeFiles/treemk_logic.dir/treemk_logic_autogen/mocs_compilation.cpp.o CMakeFiles/treemk_logic.dir/__/src/logic/mainfilelocator.cpp.o CMakeFiles/treemk_logic.dir/__/src/logic/systemprompts.cpp.o CMakeFiles/treemk_logic.dir/__/src/managers/workspacemanager.cpp.o
+/usr/bin/ranlib libtreemk_logic.a

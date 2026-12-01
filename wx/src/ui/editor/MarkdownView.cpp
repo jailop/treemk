@@ -3,13 +3,27 @@
 #include <wx/clipbrd.h>
 #include <wx/dcmemory.h>
 #include <wx/dcbuffer.h>
+#include <wx/dnd.h>
+#include <wx/imagbmp.h>
+#include <wx/imagpng.h>
+#include <wx/imagjpeg.h>
+#include <wx/imagtiff.h>
+#include <wx/imagtga.h>
+#include <wx/imagxpm.h>
+#include <wx/imagiff.h>
+#include <wx/dir.h>
+#include <wx/msgdlg.h>
+#include <thread>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
 
+class ViewDropTarget;  // fwd: full definition at bottom
+
 #include "treemk/fileutils.hpp"
+#include "treemk/images.hpp"
 #include "treemk/markdown.hpp"
 #include "treemk/regex.hpp"
 #include "treemk/slug.hpp"
@@ -88,11 +102,15 @@ private:
 
 wxDEFINE_EVENT(TREEMK_EVT_EDIT, wxCommandEvent);
 wxDEFINE_EVENT(TREEMK_EVT_LINK, wxCommandEvent);
+wxDEFINE_EVENT(TREEMK_EVT_IMAGE_READY, wxCommandEvent);
 
 MarkdownView::MarkdownView(wxWindow* parent, const ThemeTokens& theme)
     : wxControl(parent, wxID_ANY, wxDefaultPosition, {400, 300},
                 wxWANTS_CHARS),
       m_theme(theme) {
+    m_alive = std::make_shared<std::atomic<bool>>(true);
+    SetDropTarget(new ViewDropTarget(this));
+    m_imageBag = std::make_shared<ImageBag>();
     SetBackgroundStyle(wxBG_STYLE_PAINT);
     SetBackgroundColour(theme.background);
     m_scrollBar = new wxScrollBar(this, wxID_ANY, wxDefaultPosition,
@@ -114,12 +132,19 @@ MarkdownView::MarkdownView(wxWindow* parent, const ThemeTokens& theme)
     Bind(wxEVT_KILL_FOCUS, &MarkdownView::onKillFocus, this);
     m_caretTimer.SetOwner(this);
     Bind(wxEVT_TIMER, &MarkdownView::onCaretTimer, this);
+    m_imagePollTimer.SetOwner(this, 3);
+    Bind(wxEVT_TIMER, &MarkdownView::pollImages, this, 3);
 
     m_buffer.setText("");
     relayout();
 }
 
-MarkdownView::~MarkdownView() = default;
+MarkdownView::~MarkdownView() {
+    m_alive->store(false);
+    if (m_imagePollTimer.IsRunning()) {
+        m_imagePollTimer.Stop();
+    }
+}
 
 // ---------- model/layout plumbing ----------
 
@@ -177,6 +202,127 @@ std::uint64_t fnv1a(std::string_view text) {
     return h;
 }
 }  // namespace
+
+// Detect image blocks and GFM tables. Uses per-line core helpers; block
+// accumulation lives here so no O(document) re-scan happens (line starts are
+// already known through the buffer).
+void MarkdownView::detectBlocks() {
+    m_tables.clear();
+    for (std::size_t i = 0; i < m_lines.size(); ++i) {
+        m_lines[i].table = -1;
+        m_lines[i].tableRow = -1;
+        m_lines[i].imageLine = false;
+        m_lines[i].imagePath.Clear();
+    }
+    const std::size_t n = m_buffer.lineCount();
+    for (std::size_t i = 0; i < n && i < m_lines.size(); ++i) {
+        const std::size_t fenceIdx = i < m_fenced.size() ? m_fenced[i] : 0;
+        if (fenceIdx) {
+            continue;  // inside/around code
+        }
+        const std::string_view text = m_buffer.lineText(i);
+        if (const char* bang = strchr(text.data(), '!');
+            bang && static_cast<std::size_t>(bang - text.data()) <
+                        text.size()) {
+            auto img = core::parseImageBlock(text);
+            if (img.valid) {
+                m_lines[i].imageLine = true;
+                if (auto resolved = core::resolveImagePath(
+                        img.pathRaw, m_path.ToUTF8().data())) {
+                    m_lines[i].imagePath =
+                        wxString::FromUTF8(*resolved);
+                }
+                continue;
+            }
+        }
+        if (i + 1 >= n || text.find('|') == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view next = m_buffer.lineText(i + 1);
+        if (!core::looksLikeRow(text) ||
+            !core::isTableDelimiterLine(next)) {
+            continue;
+        }
+        core::TableBlock tb;
+        tb.startLine = i;
+        tb.aligns = core::tableAlignments(next);
+        tb.columns = tb.aligns.size();
+        auto addRow = [&](std::size_t lineIdx, bool header, bool delim) {
+            core::TableRow r;
+            r.line = lineIdx;
+            r.cells = core::tableCells(m_buffer.lineText(lineIdx));
+            r.header = header;
+            r.delimiter = delim;
+            tb.rows.push_back(std::move(r));
+            tb.endLine = lineIdx;
+        };
+        addRow(i, true, false);
+        addRow(i + 1, false, true);
+        std::size_t j = i + 2;
+        for (; j < n; ++j) {
+            const std::string_view line = m_buffer.lineText(j);
+            if (!core::looksLikeRow(line) || core::trim(line).empty() ||
+                core::isTableDelimiterLine(line)) {
+                break;
+            }
+            addRow(j, false, false);
+        }
+        RenderedTable rt;
+        rt.block = std::move(tb);
+        const int tableIdx = static_cast<int>(m_tables.size());
+        m_tables.push_back(std::move(rt));
+        computeTableGeometry(m_tables.back());
+        for (std::size_t r = 0; r < m_tables[tableIdx].block.rows.size();
+             ++r) {
+            const std::size_t lineIdx =
+                m_tables[tableIdx].block.rows[r].line;
+            if (lineIdx < m_lines.size()) {
+                m_lines[lineIdx].table = tableIdx;
+                m_lines[lineIdx].tableRow = static_cast<int>(r);
+            }
+        }
+        i = j - 1;  // continue after block
+    }
+}
+
+void MarkdownView::computeTableGeometry(RenderedTable& t) const {
+    constexpr int kPad = 10;
+    t.x0 = kMarginX;
+    const std::size_t cols = t.block.columns;
+    t.cols.assign(cols, {});
+    if (!m_measurer || cols == 0) {
+        return;
+    }
+    const wxSize client = GetClientSize();
+    const int maxWidth =
+        std::max(200, client.x - 2 * kMarginX - kScrollBarWidth);
+    for (std::size_t c = 0; c < cols; ++c) {
+        int w = 0;
+        for (const auto& row : t.block.rows) {
+            if (row.delimiter || c >= row.cells.size()) {
+                continue;
+            }
+            w = std::max(
+                w, m_measurer->textWidth(row.cells[c].text,
+                                         LineStyle::Text));
+        }
+        t.cols[c].width = w + 2 * kPad;
+    }
+    int total = 0;
+    for (const TableColumn& c : t.cols) {
+        total += c.width;
+    }
+    if (total > maxWidth) {
+        // v1: uniform shrink with a floor; wide cells clip (no wrap yet).
+        const double scale = static_cast<double>(maxWidth) / total;
+        total = 0;
+        for (TableColumn& c : t.cols) {
+            c.width = std::max(60, static_cast<int>(c.width * scale));
+            total += c.width;
+        }
+    }
+    t.totalWidth = total;
+}
 
 void MarkdownView::recomputeFenceState() {
     m_fenced.assign(std::max<std::size_t>(1, m_buffer.lineCount()), 0);
@@ -293,6 +439,22 @@ void MarkdownView::relayout() {
                 m_lineStyles.push_back(static_cast<unsigned char>(style));
             }
         }
+        // Block membership depends on neighbor lines: re-detect when any
+        // changed line (or its neighbors) touches table/image syntax.
+        bool blocksMayChange = false;
+        for (std::size_t i : changed) {
+            for (std::size_t k = i > 0 ? i - 1 : 0;
+                 k <= i + 1 && k < m_buffer.lineCount(); ++k) {
+                const std::string_view t = m_buffer.lineText(k);
+                if (t.find('|') != std::string_view::npos ||
+                    t.find("!(") != std::string_view::npos) {
+                    blocksMayChange = true;
+                }
+            }
+        }
+        if (blocksMayChange) {
+            detectBlocks();
+        }
         m_lineHashes = std::move(newHashes);
         return;
     }
@@ -312,6 +474,24 @@ void MarkdownView::relayout() {
         }
         m_lines[i] = std::move(lm);
         m_lineStyles[i] = static_cast<unsigned char>(style);
+    }
+    detectBlocks();
+    for (std::size_t i = 0; i < m_lines.size(); ++i) {
+        if (m_lines[i].imageLine && !m_lines[i].imagePath.empty()) {
+            requestImageLoad(m_lines[i].imagePath);
+        }
+    }
+    // Image lines: reserve display height (loaded bitmap or placeholder).
+    for (std::size_t i = 0; i < m_lines.size(); ++i) {
+        if (m_lines[i].imageLine && !m_sourceMode) {
+            const wxSize client = GetClientSize();
+            const int avail =
+                std::max(80, client.x - 2 * kMarginX - kScrollBarWidth);
+            const int h = imageDisplayHeight(m_lines[i].imagePath, avail);
+            if (h > 0) {
+                m_lines[i].height = h + 6;
+            }
+        }
     }
     m_lineHashes = std::move(newHashes);
 }
@@ -368,6 +548,9 @@ std::size_t MarkdownView::posFromXY(wxPoint pt) const {
             std::string_view seg =
                 std::string_view(m_buffer.text())
                     .substr(vl.start, vl.length);
+            if (lm.table >= 0 && !m_sourceMode) {
+                return tablePosForX(lm, i, pt.x);
+            }
             const std::size_t cps = codepointCount(seg);
             std::size_t lo = 0, hi = cps;
             const int x = pt.x - kMarginX;
@@ -391,6 +574,11 @@ wxPoint MarkdownView::caretPixel() const {
     const std::size_t line = m_buffer.lineOfPos(std::min(m_caret, m_buffer.size()));
     int y = lineYOffset(line) - m_scrollY;
     int x = kMarginX;
+    if (line < m_lines.size() && m_lines[line].table >= 0 &&
+        !m_sourceMode) {
+        x = tableXForPos(m_lines[line], line, m_caret);
+        return {x, y + m_measurer->lineHeight(styleForLine(line)) / 4};
+    }
     if (line < m_lines.size()) {
         const LineStyle style = styleForLine(line);
         for (const VisualLine& vl : m_lines[line].visual) {
@@ -409,6 +597,8 @@ wxPoint MarkdownView::caretPixel() const {
 }
 
 // ---------- selection/caret ----------
+
+class ViewDropTarget;
 
 bool MarkdownView::hasSelection() const {
     return m_selAnchor != kNoSel && m_selAnchor != m_caret;
@@ -554,6 +744,10 @@ void MarkdownView::deleteSelection() {
     m_buffer.remove(b, e - b);
     m_caret = b;
     m_selAnchor = kNoSel;
+}
+
+void MarkdownView::insertAtCaret(const wxString& text) {
+    insertAtCaret(std::string(text.ToUTF8().data(), text.ToUTF8().length()));
 }
 
 void MarkdownView::insertAtCaret(const std::string& utf8) {
@@ -845,6 +1039,25 @@ void MarkdownView::onKeyDown(wxKeyEvent& event) {
             case ' ':
                 toggleTask();
                 return;
+            case 'C':
+                doCopy(false);
+                return;
+            case 'X':
+                doCopy(true);
+                return;
+            case 'V': {
+                bool hasBitmap = false;
+                if (wxTheClipboard->Open()) {
+                    hasBitmap = wxTheClipboard->IsSupported(wxDF_BITMAP);
+                    wxTheClipboard->Close();
+                }
+                if (hasBitmap) {
+                    pasteImage();
+                } else {
+                    doPaste();
+                }
+                return;
+            }
             case 'M':
                 if (event.ShiftDown()) {
                     m_sourceMode = !m_sourceMode;
@@ -1324,6 +1537,19 @@ void MarkdownView::onMouseDown(wxMouseEvent& event) {
         }
     }
     m_caret = std::min(posFromXY(event.GetPosition()), m_buffer.size());
+    if (!m_sourceMode) {
+        const std::size_t line = m_buffer.lineOfPos(m_caret);
+        if (line < m_lines.size() && m_lines[line].imageLine &&
+            !m_lines[line].imagePath.empty()) {
+            const int yTop = lineYOffset(line) - m_scrollY;
+            const wxPoint p = event.GetPosition();
+            if (p.y >= yTop && p.y <= yTop + m_lines[line].height &&
+                p.x >= kMarginX) {
+                wxLaunchDefaultApplication(m_lines[line].imagePath);
+                return;
+            }
+        }
+    }
     if (event.ControlDown() || event.MetaDown()) {
         const std::size_t line = m_buffer.lineOfPos(m_caret);
         const std::size_t start = m_buffer.lineStart(line);
@@ -1577,6 +1803,18 @@ void MarkdownView::onPaint(wxPaintEvent&) {
         const int lh = m_measurer->lineHeight(style);
         const bool visible = acc + lm.height > 0 && acc < clientH;
         if (visible) {
+            if (lm.table >= 0 && !m_sourceMode) {
+                drawTableLine(dc, lm, acc);
+                acc += lm.height;
+                continue;
+            }
+            if (lm.imageLine && !m_sourceMode) {
+                drawImageLine(dc, lm, acc,
+                              GetClientSize().x - 2 * kMarginX -
+                                  kScrollBarWidth);
+                acc += lm.height;
+                continue;
+            }
             if (style == LineStyle::Code || style == LineStyle::FencedMeta) {
                 dc.SetBrush(m_theme.codeBackground);
                 dc.SetPen(*wxTRANSPARENT_PEN);
@@ -1729,6 +1967,380 @@ bool MarkdownView::gotoMatch(bool backwards) {
 bool MarkdownView::findNext(const wxString& pattern, bool backwards) {
     setQuery(pattern);
     return gotoMatch(backwards);
+}
+
+// ---------- images (S4.2) ----------
+
+int MarkdownView::imageDisplayHeight(const wxString& path,
+                                     int availWidth) const {
+    if (path.empty()) {
+        return 120;  // placeholder box height for missing images
+    }
+    auto it = m_images.find(path.ToUTF8().data());
+    if (it == m_images.end() || !it->second.bitmap.IsOk()) {
+        return it != m_images.end() && it->second.loading ? 120 : 120;
+    }
+    const wxSize natural = it->second.bitmap.GetSize();
+    const int w = std::min(natural.GetWidth(), availWidth);
+    return std::max(24, static_cast<int>(
+                           static_cast<double>(natural.GetHeight()) * w /
+                           std::max(1, natural.GetWidth())));
+}
+
+void MarkdownView::requestImageLoad(const wxString& path) {
+    const std::string key = path.ToUTF8().data();
+    auto it = m_images.find(key);
+    if (it != m_images.end() &&
+        (it->second.bitmap.IsOk() || it->second.loading ||
+         it->second.failed)) {
+        return;
+    }
+    if (m_pendingImages.count(key)) {
+        return;
+    }
+    m_pendingImages.insert(key);
+    if (it == m_images.end()) {
+        m_images[key].loading = true;
+    } else {
+        it->second.loading = true;
+    }
+    if (m_imagePollTimer.IsRunning() == false) {
+        m_imagePollTimer.Start(120);
+    }
+    std::string pathCopy = key;
+    std::shared_ptr<ImageBag> bag = m_imageBag;
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
+    std::thread([pathCopy, bag, alive]() {
+        auto img = std::make_shared<wxImage>();
+        bool ok = img->LoadFile(wxString::FromUTF8(pathCopy));
+        std::lock_guard<std::mutex> lock(bag->mu);
+        if (ok) {
+            bag->done.emplace_back(pathCopy, img);
+        } else {
+            bag->failed.push_back(pathCopy);
+        }
+        (void)alive;
+    }).detach();
+}
+
+void MarkdownView::pollImages(wxTimerEvent&) {
+    bool got = false;
+    {
+        std::lock_guard<std::mutex> lock(m_imageBag->mu);
+        for (auto& [key, img] : m_imageBag->done) {
+            auto it = m_images.find(key);
+            if (it != m_images.end()) {
+                it->second.bitmap = wxBitmap(*img);
+                it->second.loading = false;
+            }
+            m_pendingImages.erase(key);
+            got = true;
+        }
+        m_imageBag->done.clear();
+        for (const std::string& key : m_imageBag->failed) {
+            auto it = m_images.find(key);
+            if (it != m_images.end()) {
+                it->second.loading = false;
+                it->second.failed = true;
+            }
+            m_pendingImages.erase(key);
+            got = true;
+        }
+        m_imageBag->failed.clear();
+    }
+    if (got) {
+        relayout();  // heights change now that bitmaps are known
+        Refresh();
+    } else if (m_pendingImages.empty()) {
+        m_imagePollTimer.Stop();
+    }
+}
+
+void MarkdownView::drawImageLine(wxDC& dc, const LineMetrics& lm, int acc,
+                                 int availWidth) {
+    const std::string key = lm.imagePath.ToUTF8().data();
+    auto it = m_images.find(key);
+    if (lm.imagePath.empty() || (it != m_images.end() && it->second.failed)) {
+        // broken image: dashed placeholder + alt
+        dc.SetPen(wxPen(m_theme.brokenLink, 1, wxPENSTYLE_SHORT_DASH));
+        dc.SetBrush(*wxTRANSPARENT_BRUSH);
+        dc.DrawRectangle(kMarginX, acc + 2, std::min(320, availWidth),
+                         lm.height - 6);
+        dc.SetTextForeground(m_theme.brokenLink);
+        dc.SetFont(m_measurer->font(LineStyle::Text));
+        auto img = core::parseImageBlock(std::string(m_buffer.lineText(
+            m_buffer.lineOfPos(lm.visual.empty() ? 0 : lm.visual[0].start))));
+        dc.DrawText("[" + wxString::FromUTF8(img.alt) + "]", kMarginX + 10,
+                    acc + 8);
+        return;
+    }
+    if (it != m_images.end() && it->second.bitmap.IsOk()) {
+        const wxSize natural = it->second.bitmap.GetSize();
+        const int w = std::min(natural.GetWidth(), availWidth);
+        const int h = std::max(
+            24, static_cast<int>(static_cast<double>(natural.GetHeight()) *
+                                 w / std::max(1, natural.GetWidth())));
+        dc.DrawBitmap(it->second.bitmap, kMarginX, acc + 2, true);
+        // width clamp may need scaling: wxBitmap has no scale draw on wxDC;
+        // draw scaled copy when clamped
+        if (w != natural.GetWidth()) {
+            wxImage scaled = it->second.bitmap.ConvertToImage().Scale(
+                w, h, wxIMAGE_QUALITY_HIGH);
+            dc.DrawBitmap(wxBitmap(scaled), kMarginX, acc + 2, true);
+        }
+        return;
+    }
+    // loading placeholder
+    dc.SetPen(wxPen(m_theme.subtleMarkup, 1, wxPENSTYLE_SHORT_DASH));
+    dc.SetBrush(*wxTRANSPARENT_BRUSH);
+    dc.DrawRectangle(kMarginX, acc + 2, 200, lm.height - 6);
+}
+
+// ---------- tables (S4.3) ----------
+
+void MarkdownView::drawTableLine(wxDC& dc, const LineMetrics& lm, int acc) {
+    const RenderedTable& t = m_tables[lm.table];
+    const core::TableRow& row = t.block.rows[lm.tableRow];
+    const int lh = m_measurer->lineHeight(LineStyle::Text);
+    const int y = acc;
+    const wxColour grid = m_theme.border;
+    const int x0 = t.x0;
+
+    if (row.header) {
+        dc.SetBrush(m_theme.tableHeaderBg);
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.DrawRectangle(x0, y, t.totalWidth, lh + 4);
+    }
+    // cell texts
+    int x = x0;
+    dc.SetFont(m_measurer->font(LineStyle::Text));
+    for (std::size_t c = 0; c < t.cols.size(); ++c) {
+        const int cw = t.cols[c].width;
+        if (c < row.cells.size()) {
+            const wxString text =
+                wxString::FromUTF8(row.cells[c].text);
+            const int tw =
+                m_measurer->textWidth(row.cells[c].text, LineStyle::Text);
+            int tx = x + 5;
+            const core::Align a = c < t.block.aligns.size()
+                               ? t.block.aligns[c]
+                               : core::Align::Left;
+            if (a == Align::Center) {
+                tx = x + std::max(5, (cw - tw) / 2);
+            } else if (a == Align::Right) {
+                tx = x + std::max(5, cw - tw - 5);
+            }
+            dc.SetTextForeground(row.header ? m_theme.heading : m_theme.text);
+            // clip to column
+            dc.SetClippingRegion(x, y, cw, lh + 4);
+            dc.DrawText(text, tx, y + 2);
+            dc.DestroyClippingRegion();
+        }
+        x += cw;
+    }
+    // grid: vertical separators + header underline
+    dc.SetPen(wxPen(grid, 1));
+    x = x0;
+    for (std::size_t c = 0; c <= t.cols.size(); ++c) {
+        if (c < t.cols.size()) {
+            dc.DrawLine(x, y, x, y + lh + 4);
+            x += t.cols[c].width;
+        } else {
+            dc.DrawLine(x, y, x, y + lh + 4);
+        }
+    }
+    if (row.header) {
+        dc.DrawLine(x0, y + lh + 3, x0 + t.totalWidth, y + lh + 3);
+    }
+}
+
+int MarkdownView::tableXForPos(const LineMetrics& lm, std::size_t line,
+                               std::size_t byte) const {
+    if (lm.table < 0 || lm.table >= static_cast<int>(m_tables.size())) {
+        return kMarginX;
+    }
+    const RenderedTable& t = m_tables[lm.table];
+    if (lm.tableRow < 0 ||
+        lm.tableRow >= static_cast<int>(t.block.rows.size())) {
+        return kMarginX;
+    }
+    const core::TableRow& row = t.block.rows[lm.tableRow];
+    const std::size_t lineBase = m_buffer.lineStart(line);
+    const std::size_t local = byte > lineBase ? byte - lineBase : 0;
+    int x = t.x0;
+    for (std::size_t c = 0; c < t.cols.size(); ++c) {
+        if (c < row.cells.size()) {
+            const core::TableCell& cell = row.cells[c];
+            const std::string_view lineText = m_buffer.lineText(line);
+            std::string_view prefix = lineText.substr(
+                cell.start, std::min(local > cell.start ? local - cell.start
+                                                        : 0,
+                                     cell.length));
+            if (local <= cell.start + cell.length) {
+                const int inside = local <= cell.start
+                                       ? 0
+                                       : m_measurer->xOfCodepoint(
+                                             lineText.substr(cell.start,
+                                                             cell.length),
+                                             codepointIndexOf(
+                                                 lineText.substr(
+                                                     cell.start, cell.length),
+                                                 prefix.size()),
+                                             LineStyle::Text);
+                return x + 5 + inside;
+            }
+        }
+        x += t.cols[c].width;
+    }
+    return t.x0 + t.totalWidth;
+}
+
+std::size_t MarkdownView::tablePosForX(const LineMetrics& lm, std::size_t line,
+                                       int px) const {
+    if (lm.table < 0 || lm.table >= static_cast<int>(m_tables.size())) {
+        return m_buffer.lineStart(line);
+    }
+    const RenderedTable& t = m_tables[lm.table];
+    if (lm.tableRow < 0 ||
+        lm.tableRow >= static_cast<int>(t.block.rows.size())) {
+        return m_buffer.lineStart(line);
+    }
+    const core::TableRow& row = t.block.rows[lm.tableRow];
+    const std::size_t lineBase = m_buffer.lineStart(line);
+    const std::string_view lineText = m_buffer.lineText(line);
+    int x = t.x0;
+    for (std::size_t c = 0; c < t.cols.size(); ++c) {
+        const int cw = t.cols[c].width;
+        if (px < x + cw && c < row.cells.size()) {
+            const core::TableCell& cell = row.cells[c];
+            std::string_view seg =
+                lineText.substr(cell.start, cell.length);
+            const int local = px - x - 5;
+            std::size_t lo = 0, hi = codepointCount(seg);
+            if (local <= 0) {
+                return lineBase + cell.start;
+            }
+            while (lo < hi) {
+                const std::size_t mid = (lo + hi + 1) / 2;
+                if (m_measurer->xOfCodepoint(seg, mid, LineStyle::Text) <=
+                    local) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return lineBase + cell.start + byteOffsetOfCodepoint(seg, lo);
+        }
+        if (px < x + cw) {  // beyond last cell
+            const std::size_t end =
+                row.cells.empty() ? 0 : row.cells.back().start +
+                                          row.cells.back().length;
+            return lineBase + end;
+        }
+        x += cw;
+    }
+    const std::size_t end = row.cells.empty()
+                                ? lineText.size()
+                                : row.cells.back().start +
+                                      row.cells.back().length;
+    return lineBase + end;
+}
+
+// ---------- drop & paste ----------
+
+class ViewDropTarget : public wxFileDropTarget {
+public:
+    explicit ViewDropTarget(MarkdownView* view) : m_view(view) {}
+    bool OnDropFiles(wxCoord x, wxCoord y,
+                     const wxArrayString& filenames) override {
+        std::vector<wxString> paths;
+        paths.reserve(filenames.size());
+        for (const wxString& f : filenames) {
+            paths.push_back(f);
+        }
+        m_view->dropFiles(paths);
+        return true;
+    }
+
+private:
+    MarkdownView* m_view;
+};
+
+void MarkdownView::onDropFiles(const std::vector<wxString>& paths) {
+    insertDroppedFiles(paths);
+}
+
+void MarkdownView::insertDroppedFiles(const std::vector<wxString>& paths) {
+    if (paths.empty()) {
+        return;
+    }
+    const std::string doc = m_path.ToUTF8().data();
+    std::string text;
+    for (const wxString& p : paths) {
+        const std::string full = p.ToUTF8().data();
+        wxString name = wxFileName(p).GetFullName();
+        std::string rel = full;
+        if (!doc.empty()) {
+            wxFileName fn(wxString::FromUTF8(full));
+            const wxString relPath = [&] {
+                wxFileName f = fn;
+                f.MakeRelativeTo(wxFileName::DirName(
+                    wxFileName(wxString::FromUTF8(doc)).GetPathWithSep()));
+                return f.GetFullPath();
+            }();
+            if (!relPath.StartsWith("..") && relPath != full) {
+                rel = relPath.ToUTF8().data();
+            }
+        }
+        if (core::isImageFile(full)) {
+            text += "![" + name.ToUTF8().data() + "](" + rel + ")\n\n";
+        } else {
+            text += "[" + name.ToUTF8().data() + "](" + rel + ")\n\n";
+        }
+    }
+    insertAtCaret(text);
+}
+
+void MarkdownView::pasteImage() {
+    if (m_path.empty()) {
+        wxMessageBox("Save the document before pasting images.", "TreeMk",
+                     wxOK | wxICON_INFORMATION);
+        return;
+    }
+    if (!wxTheClipboard->Open()) {
+        return;
+    }
+    wxBitmapDataObject data;
+    const bool ok = wxTheClipboard->GetData(data) && data.IsSupported();
+    wxTheClipboard->Close();
+    if (!ok) {
+        return;
+    }
+    const wxBitmap bitmap = data.GetBitmap();
+    if (!bitmap.IsOk()) {
+        return;
+    }
+    const std::string dir = wxFileName(m_path).GetPathWithSep().ToUTF8().data();
+    std::vector<std::string> existing;
+    for (wxDir dirList(wxFileName(m_path).GetPathWithSep());
+         dirList.IsOpened();) {
+        wxString f;
+        if (dirList.GetFirst(&f, "image_*.png", wxDIR_FILES)) {
+            do {
+                existing.push_back(f.ToUTF8().data());
+            } while (dirList.GetNext(&f));
+        }
+        break;
+    }
+    const std::string name = core::nextImageName(existing);
+    const std::string full = dir + name;
+    if (!bitmap.ConvertToImage().SaveFile(
+            wxString::FromUTF8(full), wxBITMAP_TYPE_PNG)) {
+        wxMessageBox("Could not save pasted image.", "TreeMk",
+                     wxOK | wxICON_ERROR);
+        return;
+    }
+    insertAtCaret("![" + name + "](images/" + name + ")\n");
 }
 
 }  // namespace treemk::ui

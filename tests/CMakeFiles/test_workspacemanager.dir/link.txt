@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/test_workspacemanager.dir/link.d CMakeFiles/test_workspacemanager.dir/test_workspacemanager_autogen/mocs_compilation.cpp.o CMakeFiles/test_workspacemanager.dir/unit/test_workspacemanager.cpp.o -o test_workspacemanager  /usr/lib/libQt6Test.so.6.10.2 libtreemk_logic.a /usr/lib/libQt6Core.so.6.10.2

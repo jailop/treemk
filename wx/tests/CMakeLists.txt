@@ -53,3 +53,7 @@ target_link_libraries(test_model_golden PRIVATE treemk_core doctest_with_main)
 target_compile_definitions(test_model_golden PRIVATE
   GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
 add_test(NAME ModelGolden COMMAND test_model_golden)
+
+add_executable(test_tables_images unit/test_tables_images.cpp)
+target_link_libraries(test_tables_images PRIVATE treemk_core doctest_with_main)
+add_test(NAME TablesImages COMMAND test_tables_images)

@@ -37,6 +37,8 @@ ThemeTokens ThemeTokens::light() {
     t.listMarker = colourOf(P::kLightListMarker);
     t.subtleMarkup = colourOf(P::kLightSubtleMarkup);
     t.border = colourOf(P::kLightBorder);
+    t.brokenLink = colourOf(P::kLightBrokenLink);
+    t.tableHeaderBg = colourOf(P::kLightBackgroundAlt);
     t.bodyFont = defaultBody();
     t.monoFont = defaultMono();
     return t;
@@ -59,6 +61,8 @@ ThemeTokens ThemeTokens::dark() {
     t.listMarker = colourOf(P::kDarkListMarker);
     t.subtleMarkup = colourOf(P::kDarkSubtleMarkup);
     t.border = colourOf(P::kDarkBorder);
+    t.brokenLink = colourOf(P::kDarkBrokenLink);
+    t.tableHeaderBg = colourOf(P::kDarkBackgroundAlt);
     t.bodyFont = defaultBody();
     t.monoFont = defaultMono();
     return t;
@@ -69,6 +73,8 @@ ThemeTokens ThemeTokens::sepia() {
     t.background = colourOf(P::kSepiaBackground);
     t.text = colourOf(P::kSepiaText);
     t.caret = t.text;
+    t.brokenLink = colourOf(P::kSepiaBrokenLink);
+    t.tableHeaderBg = colourOf(P::kSepiaBackgroundAlt);
     return t;
 }
 

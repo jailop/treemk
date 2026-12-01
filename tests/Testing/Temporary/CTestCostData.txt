@@ -1,0 +1,11 @@
+MarkdownConversion 0 0
+MainFileLocator 0 0
+WorkspaceManager 0 0
+AIAssistDialog 0 0
+Integration 0 0
+---
+MarkdownConversion
+MainFileLocator
+WorkspaceManager
+AIAssistDialog
+Integration

@@ -1,0 +1,2 @@
+/usr/bin/ar qc libtest_helpers.a CMakeFiles/test_helpers.dir/test_helpers_autogen/mocs_compilation.cpp.o CMakeFiles/test_helpers.dir/test_markdown_helper.cpp.o
+/usr/bin/ranlib libtest_helpers.a

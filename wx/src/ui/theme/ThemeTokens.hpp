@@ -30,6 +30,8 @@ struct ThemeTokens {
     wxColour listMarker;
     wxColour subtleMarkup;
     wxColour border;
+    wxColour brokenLink;
+    wxColour tableHeaderBg;
     wxFont bodyFont;
     wxFont monoFont;
 };

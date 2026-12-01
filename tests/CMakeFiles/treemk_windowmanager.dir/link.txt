@@ -1,0 +1,2 @@
+/usr/bin/ar qc libtreemk_windowmanager.a CMakeFiles/treemk_windowmanager.dir/treemk_windowmanager_autogen/mocs_compilation.cpp.o CMakeFiles/treemk_windowmanager.dir/__/src/managers/windowmanager.cpp.o
+/usr/bin/ranlib libtreemk_windowmanager.a

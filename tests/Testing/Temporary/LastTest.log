@@ -1,0 +1,83 @@
+Start testing: Nov 30 13:04 EST
+----------------------------------------------------------
+Unable to find executable: /home/jailop/devel/datainquiry/treemk/tests/test_markdown_conversion
+1/5 Testing: MarkdownConversion
+1/5 Test: MarkdownConversion
+Command: ""
+Directory: /home/jailop/devel/jailop/treemk/tests
+"MarkdownConversion" start time: 
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"MarkdownConversion" end time: Nov 30 13:04 EST
+"MarkdownConversion" time elapsed: 00:00:00
+----------------------------------------------------------
+
+Unable to find executable: /home/jailop/devel/datainquiry/treemk/tests/test_mainfilelocator
+2/5 Testing: MainFileLocator
+2/5 Test: MainFileLocator
+Command: ""
+Directory: /home/jailop/devel/jailop/treemk/tests
+"MainFileLocator" start time: 
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"MainFileLocator" end time: Nov 30 13:04 EST
+"MainFileLocator" time elapsed: 00:00:00
+----------------------------------------------------------
+
+Unable to find executable: /home/jailop/devel/datainquiry/treemk/tests/test_workspacemanager
+3/5 Testing: WorkspaceManager
+3/5 Test: WorkspaceManager
+Command: ""
+Directory: /home/jailop/devel/jailop/treemk/tests
+"WorkspaceManager" start time: 
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"WorkspaceManager" end time: Nov 30 13:04 EST
+"WorkspaceManager" time elapsed: 00:00:00
+----------------------------------------------------------
+
+Unable to find executable: /home/jailop/devel/datainquiry/treemk/tests/test_aiassist_dialog
+4/5 Testing: AIAssistDialog
+4/5 Test: AIAssistDialog
+Command: ""
+Directory: /home/jailop/devel/jailop/treemk/tests
+"AIAssistDialog" start time: 
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"AIAssistDialog" end time: Nov 30 13:04 EST
+"AIAssistDialog" time elapsed: 00:00:00
+----------------------------------------------------------
+
+Unable to find executable: /home/jailop/devel/datainquiry/treemk/tests/test_integration
+5/5 Testing: Integration
+5/5 Test: Integration
+Command: ""
+Directory: /home/jailop/devel/jailop/treemk/tests
+"Integration" start time: 
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"Integration" end time: Nov 30 13:04 EST
+"Integration" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Nov 30 13:04 EST

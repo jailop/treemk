@@ -1,5 +1,6 @@
 #include <memory>
 #include <wx/cmdline.h>
+#include <wx/image.h>
 #include <wx/stdpaths.h>
 #include <wx/filename.h>
 #include <wx/snglinst.h>
@@ -17,6 +18,7 @@ public:
             return false;
         }
         SetAppName("TreeMk");
+        wxInitAllImageHandlers();
         m_ipcLock.reset(new wxSingleInstanceChecker(
             "treemk-instance-lock"));
         if (m_ipcLock->IsAnotherRunning()) {

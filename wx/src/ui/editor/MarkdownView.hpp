@@ -4,10 +4,16 @@
 
 #include <memory>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "treemk/markdown.hpp"
+#include "treemk/tables.hpp"
 #include "ui/editor/Layout.hpp"
 #include "ui/editor/TextBuffer.hpp"
 #include "ui/theme/ThemeTokens.hpp"
@@ -72,15 +78,33 @@ public:
     // always reveals them. Ctrl+Shift+M toggles full source mode.
     void setSourceMode(bool on) {
         m_sourceMode = on;
+        relayout();
         Refresh();
     }
     bool sourceMode() const { return m_sourceMode; }
+    // Public drop entry (used by the file drop target).
+    void dropFiles(const std::vector<wxString>& paths);
 
 private:
     struct LineMetrics {
         std::vector<VisualLine> visual;
         int height = 0;
         std::vector<core::StyledSpan> spans;  // inline styling (line-local)
+        int table = -1;     // index into m_tables; -1 = plain line
+        int tableRow = -1;  // row index within that block
+        bool imageLine = false;
+        wxString imagePath;   // resolved absolute file (empty = not found)
+        wxSize imageSize;     // displayed size (px) for image lines
+    };
+
+    struct TableColumn {
+        int width = 0;  // px, content + padding
+    };
+    struct RenderedTable {
+        core::TableBlock block;
+        std::vector<TableColumn> cols;
+        int x0 = 0;       // left pixel of the table
+        int totalWidth = 0;
     };
 
     void relayout();
@@ -88,6 +112,13 @@ private:
                        const std::vector<std::uint64_t>& newHashes,
                        std::vector<std::size_t>& changed) const;
     void recomputeFenceState();
+    void detectBlocks();
+    void computeTableGeometry(RenderedTable& t) const;
+    int tableXForPos(const LineMetrics& lm, std::size_t line,
+                     std::size_t byte) const;
+    std::size_t tablePosForX(const LineMetrics& lm, std::size_t line,
+                             int x) const;
+    int imageDisplayHeight(const wxString& path, int availWidth) const;
     LineStyle styleForLine(std::size_t line) const;
     int totalHeight() const;
     int viewportHeight() const;
@@ -108,6 +139,7 @@ private:
 
     void noteEdit();
     void insertAtCaret(const std::string& utf8);
+    void insertAtCaret(const wxString& text);
     void deleteSelection();
     void undo();
     void redo();
@@ -138,6 +170,16 @@ private:
     void onMouseMotion(wxMouseEvent& event);
     void onMouseUp(wxMouseEvent& event);
     void onWheel(wxMouseEvent& event);
+    struct ImageBag {
+        std::mutex mu;
+        std::vector<std::pair<std::string, std::shared_ptr<wxImage>>> done;
+        std::vector<std::string> failed;
+    };
+    void onDropFiles(const std::vector<wxString>& paths);
+    void insertDroppedFiles(const std::vector<wxString>& paths);
+    void pasteImage();
+    void pollImages(wxTimerEvent& event);
+    void requestImageLoad(const wxString& path);
     void onScroll(wxScrollEvent& event);
     void onSetFocus(wxFocusEvent& event);
     void onKillFocus(wxFocusEvent& event);
@@ -194,7 +236,21 @@ private:
 
     wxScrollBar* m_scrollBar = nullptr;
     wxTimer m_caretTimer;
+    wxTimer m_imagePollTimer;
 
+    struct ImageEntry {
+        wxBitmap bitmap;
+        bool loading = false;
+        bool failed = false;
+    };
+    std::vector<RenderedTable> m_tables;
+    std::unordered_map<std::string, ImageEntry> m_images;
+    std::unordered_set<std::string> m_pendingImages;
+    std::shared_ptr<std::atomic<bool>> m_alive;
+    std::shared_ptr<ImageBag> m_imageBag;
+    void drawTableLine(wxDC& dc, const LineMetrics& lm, int acc);
+    void drawImageLine(wxDC& dc, const LineMetrics& lm, int acc,
+                       int availWidth);
     static bool isWordChar(char c);
     static bool isUtf8Continuation(unsigned char c);
     static constexpr std::size_t kNoSel = static_cast<std::size_t>(-1);
