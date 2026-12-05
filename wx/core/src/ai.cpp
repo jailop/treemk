@@ -8,17 +8,33 @@ using nlohmann::json;
 
 namespace treemk::core::ai {
 
+namespace {
+const char* kPersona = "You are a helpful writing assistant.";
+const char* kContract =
+    "Respond with the modified "
+    "or generated text in markdown format. Place the main result text "
+    "inside a code block delimited by triple backticks (```) with "
+    "'result' as the language identifier. Example format:\n"
+    "```result\n"
+    "your modified text here\n"
+    "```\n"
+    "You may include brief explanations outside the code block if "
+    "helpful, but the edited text must be inside the ```result code "
+    "block.";
+}  // namespace
+
 std::string systemPrompt() {
-    return "You are a helpful writing assistant. Respond with the modified "
-           "or generated text in markdown format. Place the main result text "
-           "inside a code block delimited by triple backticks (```) with "
-           "'result' as the language identifier. Example format:\n"
-           "```result\n"
-           "your modified text here\n"
-           "```\n"
-           "You may include brief explanations outside the code block if "
-           "helpful, but the edited text must be inside the ```result code "
-           "block.";
+    return std::string(kPersona) + " " + kContract;
+}
+
+std::string systemPrompt(const std::string& custom) {
+    if (custom.empty()) {
+        return systemPrompt();
+    }
+    if (custom.find("```result") != std::string::npos) {
+        return custom;  // caller knows the contract; use verbatim
+    }
+    return custom + "\n\n" + kContract;
 }
 
 std::string userPrompt(const std::string& instruction,

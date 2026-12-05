@@ -45,6 +45,8 @@ inline constexpr std::string_view restoreSession = "general/restoreSession";
 inline constexpr bool defRestoreSession = true;
 inline constexpr std::string_view confirmDelete = "general/confirmDelete";
 inline constexpr bool defConfirmDelete = true;
+inline constexpr std::string_view focusMode = "general/focusMode";
+inline constexpr bool defFocusMode = false;
 
 // ai (per baselines/settings/keys.md)
 inline constexpr std::string_view aiEnabled = "ai/enabled";
@@ -64,8 +66,20 @@ inline constexpr std::string_view defAiOpenaiEndpoint =
 inline constexpr std::string_view aiOpenaiModel = "ai/openai/model";
 inline constexpr std::string_view defAiOpenaiModel = "gpt-4o-mini";
 inline constexpr std::string_view aiOpenaiApiKey = "ai/openai/apikey";
+// custom assistant persona; empty = builtin default prompt (S8 P8). The
+// result-block contract is always appended by core::ai::systemPrompt(custom).
+inline constexpr std::string_view aiSystemPrompt = "ai/systemPrompt";
+inline constexpr std::string_view defAiSystemPrompt = "";
 inline constexpr std::string_view aiOpenaiTimeout = "ai/openai/timeout";
 inline constexpr int defAiOpenaiTimeout = 30;
+
+// line break / wrap (S8)
+inline constexpr std::string_view lineBreakEnabled =
+    "editor/lineBreakEnabled";
+inline constexpr bool defLineBreakEnabled = false;
+inline constexpr std::string_view lineBreakColumns =
+    "editor/lineBreakColumns";
+inline constexpr int defLineBreakColumns = 80;
 
 // editor (cont.)
 inline constexpr std::string_view enableWordPrediction =

@@ -93,6 +93,12 @@ public:
             .GetWidth();
     }
 
+    // Pixel advance of a raw UTF-8 byte range (Text style) for the
+    // tables-core CellMeasurer seam (S8b cell wrap).
+    int textWidthPx(const char* d, std::size_t n) const {
+        return textWidth(std::string_view(d, n), LineStyle::Text);
+    }
+
     int prefixWidth(std::string_view text, std::size_t codepoints,
                     LineStyle style) const override {
         return textWidth(text.substr(0, byteOffsetOfCodepoint(text, codepoints)),
@@ -539,6 +545,16 @@ void MarkdownView::drawDiagramLine(wxDC& dc, const LineMetrics& lm, int acc,
 void MarkdownView::detectBlocks() {
     m_tables.clear();
     for (std::size_t i = 0; i < m_lines.size(); ++i) {
+        if (m_lines[i].table >= 0) {
+            // S8b: a line flagged as a table row in the previous pass got a
+            // fragment-derived height. If it is no longer part of a table
+            // (header/delimiter edited away) after this re-detect, restore
+            // its natural wrapped height. Images/diagrams (table==-1) are
+            // left for reserveBlockHeights().
+            m_lines[i].height = std::max(
+                1, static_cast<int>(m_lines[i].visual.size()) *
+                       m_measurer->lineHeight(styleForLine(i)));
+        }
         m_lines[i].table = -1;
         m_lines[i].tableRow = -1;
         m_lines[i].imageLine = false;
@@ -611,11 +627,32 @@ void MarkdownView::detectBlocks() {
             if (lineIdx < m_lines.size()) {
                 m_lines[lineIdx].table = tableIdx;
                 m_lines[lineIdx].tableRow = static_cast<int>(r);
+                if (!m_sourceMode) {
+                    // Cell wrap may make rows taller than one text line
+                    // (S8b). Source mode keeps the raw-line height.
+                    m_lines[lineIdx].height = std::max(
+                        1, m_tables[tableIdx].rows[r].height);
+                }
             }
         }
         i = j - 1;  // continue after block
     }
 }
+
+namespace {
+// tableCells() already resolved \| -> | into cell.text (span still holds
+// raw bytes). Rebuild a ResolvedCell (cp -> bytes-within-span) from the
+// raw span so fragment cpStart maps back to SOURCE bytes if ever needed;
+// wrapping itself only needs resolved text + a resolved byte map, which
+// resolveTableCell on the RAW span would give — but we do not have the
+// raw line here. Resolving from the resolved text is byte-identical for
+// non-escape content and escape-free after resolution, which is all wrap
+// needs (caret maps cp -> resolved byte -> span via tableCells' map,
+// rebuilt here with resolveTableCell against cell.text).
+core::ResolvedCell resolveFromSpan(const core::TableCell& cell) {
+    return core::resolveTableCell(cell.text);
+}
+}  // namespace
 
 void MarkdownView::computeTableGeometry(RenderedTable& t) const {
     constexpr int kPad = 10;
@@ -645,7 +682,8 @@ void MarkdownView::computeTableGeometry(RenderedTable& t) const {
         total += c.width;
     }
     if (total > maxWidth) {
-        // v1: uniform shrink with a floor; wide cells clip (no wrap yet).
+        // Wide tables: shrink columns towards the 60px floor; cell text
+        // then wraps inside the column (S8b) instead of clipping.
         const double scale = static_cast<double>(maxWidth) / total;
         total = 0;
         for (TableColumn& c : t.cols) {
@@ -654,6 +692,46 @@ void MarkdownView::computeTableGeometry(RenderedTable& t) const {
         }
     }
     t.totalWidth = total;
+
+    // Wrap each cell into column-width fragments and derive row heights.
+    const int lh = m_measurer->lineHeight(LineStyle::Text);
+    const int kCellPadY = 2;
+    t.rows.clear();
+    for (const auto& row : t.block.rows) {
+        RowRender rr;
+        rr.byCol.resize(t.cols.size());
+        rr.height = std::max(lh + 4, 2 * kCellPadY + lh);
+        if (row.delimiter) {
+            t.rows.push_back(std::move(rr));
+            continue;
+        }
+        for (std::size_t c = 0; c < row.cells.size() &&
+                                c < t.cols.size(); ++c) {
+            const std::size_t spanW = row.cells[c].length;
+            if (spanW == 0) {
+                continue;
+            }
+            // Caret mapping works in RESOLVED-text coordinates: fragments
+            // carry cp ranges over cell.text, and tableXForPos maps
+            // span bytes -> resolved cps with the same resolver seam.
+            core::CellMeasurer cm;
+            const WxMeasurer* me = m_measurer.get();
+            cm.ctx = me;
+            cm.advance = [](const void* ctx, const char* d, std::size_t n) {
+                return static_cast<const WxMeasurer*>(ctx)->textWidthPx(d, n);
+            };
+            // v1 draws text inset 5px per side; wrap to the same content box.
+            rr.byCol[c] = core::wrapResolvedCell(
+                resolveFromSpan(row.cells[c]), cm,
+                static_cast<std::size_t>(std::max(8, t.cols[c].width - 10)));
+            const std::size_t n = rr.byCol[c].size();
+            if (n > 1 || (n == 1 && !rr.byCol[c].front().text.empty())) {
+                rr.height = std::max(
+                    rr.height, 2 * kCellPadY + lh * static_cast<int>(n));
+            }
+        }
+        t.rows.push_back(std::move(rr));
+    }
 }
 
 void MarkdownView::recomputeFenceState() {
@@ -927,7 +1005,7 @@ std::size_t MarkdownView::posFromXY(wxPoint pt) const {
                 std::string_view(m_buffer.text())
                     .substr(vl.start, vl.length);
             if (lm.table >= 0 && !m_sourceMode) {
-                return tablePosForX(lm, i, pt.x);
+                return tablePosForX(lm, i, pt.x, std::max(0, y - acc));
             }
             const std::size_t cps = codepointCount(seg);
             std::size_t lo = 0, hi = cps;
@@ -955,7 +1033,7 @@ wxPoint MarkdownView::caretPixel() const {
     if (line < m_lines.size() && m_lines[line].table >= 0 &&
         !m_sourceMode) {
         x = tableXForPos(m_lines[line], line, m_caret);
-        return {x, y + m_measurer->lineHeight(styleForLine(line)) / 4};
+        return {x, y + tableYForPos(m_lines[line], line, m_caret)};
     }
     if (line < m_lines.size()) {
         const LineStyle style = styleForLine(line);
@@ -1078,6 +1156,12 @@ void MarkdownView::moveVertical(bool down, bool extend) {
         const LineMetrics& lm = m_lines[i];
         if (probe >= acc && probe < acc + lm.height) {
             const int local = probe - acc;
+            if (lm.table >= 0 && !m_sourceMode) {
+                // S8b: vertical moves into a wrapped table row use the
+                // same fragment hit-test as mouse clicks.
+                setCaret(tablePosForX(lm, i, x, local), extend);
+                return;
+            }
             const LineStyle style = styleForLine(i);
             const int lh = m_measurer->lineHeight(style);
             std::size_t v = lm.visual.empty()
@@ -2390,6 +2474,7 @@ void MarkdownView::onPaint(wxPaintEvent&) {
 // ---------- find ----------
 
 void MarkdownView::setQuery(const wxString& pattern) {
+    m_query = pattern;
     m_matches.clear();
     if (!pattern.empty()) {
         const core::Regex re(toUtf8(pattern));
@@ -2441,6 +2526,200 @@ bool MarkdownView::gotoMatch(bool backwards) {
 bool MarkdownView::findNext(const wxString& pattern, bool backwards) {
     setQuery(pattern);
     return gotoMatch(backwards);
+}
+
+namespace {
+std::size_t cpCount(std::string_view s) {
+    std::size_t n = 0;
+    for (char c : s) {
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+            ++n;
+        }
+    }
+    return n;
+}
+// Byte index just past the n-th codepoint (n may exceed the length).
+std::size_t byteAfterCp(std::string_view s, std::size_t n) {
+    std::size_t seen = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) {
+            if (seen == n) {
+                return i;
+            }
+            ++seen;
+        }
+    }
+    return s.size();
+}
+}  // namespace
+
+void MarkdownView::breakLines(int columns) {
+    if (columns <= 0) {
+        return;
+    }
+    std::size_t b = 0;
+    std::size_t e = m_buffer.size();
+    if (hasSelection()) {
+        auto [sb, se] = selectionRange();
+        b = sb;
+        e = se;
+    }
+    const std::string text = m_buffer.substring(b, e - b);
+    std::string out;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        std::size_t nl = text.find('\n', pos);
+        std::string_view line = text.substr(
+            pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        while (cpCount(line) > static_cast<std::size_t>(columns)) {
+            // last space with codepoint index < columns
+            std::size_t cutByte = std::string::npos;
+            std::size_t cp = 0;
+            for (std::size_t i = 0; i < line.size(); ++i) {
+                if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80) {
+                    if (cp >= static_cast<std::size_t>(columns)) {
+                        break;
+                    }
+                    if (line[i] == ' ') {
+                        cutByte = i;
+                    }
+                    ++cp;
+                }
+            }
+            std::string head;
+            std::string rest;
+            if (cutByte != std::string::npos) {
+                head = std::string(line.substr(0, cutByte));
+                std::string_view r = line.substr(cutByte + 1);
+                const std::size_t nb = r.find_first_not_of(' ');
+                rest = nb == std::string_view::npos
+                           ? std::string()
+                           : std::string(r.substr(nb));
+            } else {
+                const std::size_t hb = byteAfterCp(line,
+                                                   static_cast<std::size_t>(columns));
+                head = std::string(line.substr(0, hb));
+                rest = std::string(line.substr(hb));
+            }
+            out += head;
+            out += '\n';
+            line = rest;
+        }
+        out += line;
+        if (nl == std::string::npos) {
+            break;
+        }
+        out += '\n';
+        pos = nl + 1;
+    }
+    if (out == text) {
+        return;
+    }
+    m_buffer.replace(b, e - b, out);
+    m_caret = b + out.size();
+    m_selAnchor = kNoSel;
+    noteEdit();
+    ensureCaretVisible();
+    Refresh();
+}
+
+void MarkdownView::joinLines() {
+    std::size_t b = 0;
+    std::size_t e = m_buffer.size();
+    const bool sel = hasSelection();
+    if (sel) {
+        auto [sb, se] = selectionRange();
+        b = sb;
+        e = se;
+    }
+    std::string text = m_buffer.substring(b, e - b);
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') {
+            const bool prevText =
+                i > 0 && text[i - 1] != '\n' && !(sel && i == 0);
+            const bool nextText =
+                i + 1 < text.size() && text[i + 1] != '\n';
+            if (!sel) {
+                // whole doc: only single-newline paragraph continuations
+                if (prevText && nextText) {
+                    out += ' ';
+                    continue;
+                }
+            } else {
+                // selection: join everything (Qt replaces all \n with space)
+                out += ' ';
+                continue;
+            }
+        }
+        out += text[i];
+    }
+    if (out == text) {
+        return;
+    }
+    m_buffer.replace(b, e - b, out);
+    m_caret = b + out.size();
+    m_selAnchor = kNoSel;
+    noteEdit();
+    ensureCaretVisible();
+    Refresh();
+}
+
+std::size_t MarkdownView::replaceCurrent(const wxString& replacement) {
+    if (m_matches.empty()) {
+        return 0;
+    }
+    const std::string rep = toUtf8(replacement);
+    const std::size_t from = m_caret;
+    // First match at or after the caret (wrap to the front if none).
+    std::size_t idx = m_matches.size();
+    for (std::size_t i = 0; i < m_matches.size(); ++i) {
+        if (m_matches[i].first >= from) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == m_matches.size()) {
+        idx = 0;
+    }
+    const auto [b, e] = m_matches[idx];
+    m_buffer.replace(b, e - b, rep);
+    const std::size_t newCaret = b + rep.size();
+    m_selAnchor = kNoSel;
+    noteEdit();
+    // Recompute matches, then place caret at the next match after the edit.
+    setQuery(m_query);
+    m_caret = newCaret;
+    for (const auto& [mb, me] : m_matches) {
+        if (mb >= newCaret) {
+            m_caret = mb;
+            break;
+        }
+    }
+    relayout();
+    ensureCaretVisible();
+    Refresh();
+    return m_matches.size();
+}
+
+std::size_t MarkdownView::replaceAll(const wxString& replacement) {
+    if (m_matches.empty()) {
+        return 0;
+    }
+    const std::string rep = toUtf8(replacement);
+    m_buffer.beginEdit();  // one undo step for the whole batch
+    // Apply back-to-front so earlier byte offsets stay valid.
+    for (std::size_t i = m_matches.size(); i-- > 0;) {
+        const auto [b, e] = m_matches[i];
+        m_buffer.replace(b, e - b, rep);
+    }
+    m_buffer.endEdit();
+    m_selAnchor = kNoSel;
+    noteEdit();
+    setQuery(m_query);  // refresh highlight for remaining/new matches
+    Refresh();
+    return m_matches.size();
 }
 
 // ---------- images (S4.2) ----------
@@ -2582,39 +2861,64 @@ void MarkdownView::drawImageLine(wxDC& dc, const LineMetrics& lm, int acc,
 void MarkdownView::drawTableLine(wxDC& dc, const LineMetrics& lm, int acc) {
     const RenderedTable& t = m_tables[lm.table];
     const core::TableRow& row = t.block.rows[lm.tableRow];
+    static const RowRender kEmpty{};
+    const RowRender& rr = lm.tableRow >= 0 &&
+                                  lm.tableRow < static_cast<int>(t.rows.size())
+                              ? t.rows[lm.tableRow]
+                              : kEmpty;
     const int lh = m_measurer->lineHeight(LineStyle::Text);
     const int y = acc;
+    const int rowH = lm.height;  // = rows[..].height from geometry
     const wxColour grid = m_theme.border;
     const int x0 = t.x0;
 
     if (row.header) {
         dc.SetBrush(m_theme.tableHeaderBg);
         dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.DrawRectangle(x0, y, t.totalWidth, lh + 4);
+        dc.DrawRectangle(x0, y, t.totalWidth, rowH);
     }
-    // cell texts
+    // cell texts (wrapped fragments stacked vertically, S8b)
     int x = x0;
     dc.SetFont(m_measurer->font(LineStyle::Text));
     for (std::size_t c = 0; c < t.cols.size(); ++c) {
         const int cw = t.cols[c].width;
         if (c < row.cells.size()) {
-            const wxString text =
-                wxString::FromUTF8(row.cells[c].text);
-            const int tw =
-                m_measurer->textWidth(row.cells[c].text, LineStyle::Text);
-            int tx = x + 5;
             const core::Align a = c < t.block.aligns.size()
-                               ? t.block.aligns[c]
-                               : core::Align::Left;
-            if (a == core::Align::Center) {
-                tx = x + std::max(5, (cw - tw) / 2);
-            } else if (a == core::Align::Right) {
-                tx = x + std::max(5, cw - tw - 5);
-            }
+                                      ? t.block.aligns[c]
+                                      : core::Align::Left;
             dc.SetTextForeground(row.header ? m_theme.heading : m_theme.text);
-            // clip to column
-            dc.SetClippingRegion(x, y, cw, lh + 4);
-            dc.DrawText(text, tx, y + 2);
+            dc.SetClippingRegion(x, y, cw, rowH);
+            const std::vector<core::CellFragment>& frags =
+                c < rr.byCol.size() ? rr.byCol[c]
+                                    : std::vector<core::CellFragment>{};
+            if ((frags.empty() || row.delimiter) &&
+                !row.cells[c].text.empty()) {
+                // Delimiter row (dashes) / unwrapped fallback: source text
+                // as-is on the first fragment slot.
+                const wxString text =
+                    wxString::FromUTF8(row.cells[c].text);
+                const int tw = m_measurer->textWidth(row.cells[c].text,
+                                                     LineStyle::Text);
+                int tx = x + 5;
+                if (a == core::Align::Center)
+                    tx = x + std::max(5, (cw - tw) / 2);
+                else if (a == core::Align::Right)
+                    tx = x + std::max(5, cw - tw - 5);
+                dc.DrawText(text, tx, y + 2);
+            } else {
+                for (std::size_t fi = 0; fi < frags.size(); ++fi) {
+                    const wxString text =
+                        wxString::FromUTF8(frags[fi].text);
+                    const int tw = m_measurer->textWidth(
+                        frags[fi].text, LineStyle::Text);
+                    int tx = x + 5;
+                    if (a == core::Align::Center)
+                        tx = x + std::max(5, (cw - tw) / 2);
+                    else if (a == core::Align::Right)
+                        tx = x + std::max(5, cw - tw - 5);
+                    dc.DrawText(text, tx, y + 2 + (int)fi * lh);
+                }
+            }
             dc.DestroyClippingRegion();
         }
         x += cw;
@@ -2624,15 +2928,65 @@ void MarkdownView::drawTableLine(wxDC& dc, const LineMetrics& lm, int acc) {
     x = x0;
     for (std::size_t c = 0; c <= t.cols.size(); ++c) {
         if (c < t.cols.size()) {
-            dc.DrawLine(x, y, x, y + lh + 4);
+            dc.DrawLine(x, y, x, y + rowH);
             x += t.cols[c].width;
         } else {
-            dc.DrawLine(x, y, x, y + lh + 4);
+            dc.DrawLine(x, y, x, y + rowH);
         }
     }
     if (row.header) {
-        dc.DrawLine(x0, y + lh + 3, x0 + t.totalWidth, y + lh + 3);
+        dc.DrawLine(x0, y + rowH - 1, x0 + t.totalWidth, y + rowH - 1);
     }
+}
+
+namespace {
+// Caret byte -> wrapped fragment index (S8b). `local` is the byte offset
+// within the cell's RAW span; fragment cp ranges are over the resolved
+// text, so bridge through the same resolver the wrapper used.
+std::size_t fragmentForByte(const std::vector<core::CellFragment>& frags,
+                            std::string_view span, std::size_t local) {
+    const auto rc = core::resolveTableCell(span);
+    std::size_t cp = 0;
+    for (std::size_t i = 0; i + 1 < rc.cpByte.size(); ++i) {
+        if (rc.cpByte[i] <= local) cp = i;
+    }
+    for (std::size_t f = 0; f < frags.size(); ++f) {
+        if (cp < frags[f].cpStart) return f;  // early: clamp to this slot
+        if (cp < frags[f].cpStart + frags[f].cpCount) return f;
+    }
+    return frags.empty() ? 0 : frags.size() - 1;
+}
+}  // namespace
+
+int MarkdownView::tableYForPos(const LineMetrics& lm, std::size_t line,
+                               std::size_t byte) const {
+    (void)line;
+    if (lm.table < 0 || lm.table >= static_cast<int>(m_tables.size())) {
+        return 0;
+    }
+    const RenderedTable& t = m_tables[lm.table];
+    if (lm.tableRow < 0 ||
+        lm.tableRow >= static_cast<int>(t.block.rows.size()) ||
+        lm.tableRow >= static_cast<int>(t.rows.size())) {
+        return 0;
+    }
+    const core::TableRow& row = t.block.rows[lm.tableRow];
+    const RowRender& rr = t.rows[lm.tableRow];
+    const std::size_t lh = m_measurer->lineHeight(LineStyle::Text);
+    const std::size_t lineBase = m_buffer.lineStart(line);
+    const std::size_t local = byte > lineBase ? byte - lineBase : 0;
+    const std::string_view lineText = m_buffer.lineText(line);
+    for (std::size_t c = 0; c < row.cells.size() && c < rr.byCol.size();
+         ++c) {
+        const core::TableCell& cell = row.cells[c];
+        if (local <= cell.start + cell.length) {
+            const std::size_t f = fragmentForByte(
+                rr.byCol[c], lineText.substr(cell.start, cell.length),
+                local > cell.start ? local - cell.start : 0);
+            return 2 + static_cast<int>(f * lh);
+        }
+    }
+    return 2;  // before first cell: outer pipe bytes etc.
 }
 
 int MarkdownView::tableXForPos(const LineMetrics& lm, std::size_t line,
@@ -2646,27 +3000,50 @@ int MarkdownView::tableXForPos(const LineMetrics& lm, std::size_t line,
         return kMarginX;
     }
     const core::TableRow& row = t.block.rows[lm.tableRow];
+    // Empty rows: geometry was skipped (no measurer); no wrap info exists,
+    // behave like v1 single-line cells.
+    static const RowRender kEmpty{};
+    const RowRender& rr =
+        lm.tableRow >= 0 && lm.tableRow < static_cast<int>(t.rows.size())
+            ? t.rows[lm.tableRow]
+            : kEmpty;
     const std::size_t lineBase = m_buffer.lineStart(line);
     const std::size_t local = byte > lineBase ? byte - lineBase : 0;
+    const std::string_view lineText = m_buffer.lineText(line);
     int x = t.x0;
     for (std::size_t c = 0; c < t.cols.size(); ++c) {
         if (c < row.cells.size()) {
             const core::TableCell& cell = row.cells[c];
-            const std::string_view lineText = m_buffer.lineText(line);
-            std::string_view prefix = lineText.substr(
-                cell.start, std::min(local > cell.start ? local - cell.start
-                                                        : 0,
-                                     cell.length));
             if (local <= cell.start + cell.length) {
-                const int inside = local <= cell.start
-                                       ? 0
-                                       : m_measurer->xOfCodepoint(
-                                             lineText.substr(cell.start,
-                                                             cell.length),
-                                             codepointIndexOf(
-                                                 lineText.substr(
-                                                     cell.start, cell.length),
-                                                 prefix.size()),
+                std::string_view span =
+                    lineText.substr(cell.start, cell.length);
+                const std::size_t inCell =
+                    local > cell.start ? local - cell.start : 0;
+                const auto rc = core::resolveTableCell(span);
+                std::size_t cp = 0;
+                for (std::size_t i = 0; i + 1 < rc.cpByte.size(); ++i) {
+                    if (rc.cpByte[i] <= inCell) {
+                        cp = i;
+                    }
+                }
+                const std::vector<core::CellFragment>& frags =
+                    c < rr.byCol.size() ? rr.byCol[c]
+                                        : std::vector<core::CellFragment>{};
+                const std::size_t f =
+                    fragmentForByte(frags, span,
+                                    local > cell.start ? local - cell.start
+                                                       : 0);
+                std::string_view useText = span;
+                std::size_t useCp = cp;
+                if (f < frags.size()) {
+                    useText = frags[f].text;
+                    useCp = cp >= frags[f].cpStart
+                                ? std::min(cp - frags[f].cpStart,
+                                           frags[f].cpCount)
+                                : 0;
+                }
+                const int inside =
+                    m_measurer->xOfCodepoint(useText, useCp,
                                              LineStyle::Text);
                 return x + 5 + inside;
             }
@@ -2676,8 +3053,9 @@ int MarkdownView::tableXForPos(const LineMetrics& lm, std::size_t line,
     return t.x0 + t.totalWidth;
 }
 
-std::size_t MarkdownView::tablePosForX(const LineMetrics& lm, std::size_t line,
-                                       int px) const {
+std::size_t MarkdownView::tablePosForX(const LineMetrics& lm,
+                                       std::size_t line, int px,
+                                       int yInLine) const {
     if (lm.table < 0 || lm.table >= static_cast<int>(m_tables.size())) {
         return m_buffer.lineStart(line);
     }
@@ -2696,21 +3074,55 @@ std::size_t MarkdownView::tablePosForX(const LineMetrics& lm, std::size_t line,
             const core::TableCell& cell = row.cells[c];
             std::string_view seg =
                 lineText.substr(cell.start, cell.length);
+            // S8b: y picks the wrapped fragment; its leading space (a
+            // consumed break char) maps back to itself, and text beyond
+            // the last fragment clamps to cell end.
+            const int rowH = std::max(1, lm.height);
+            std::string_view useSeg = seg;
+            std::size_t segByteBase = 0;
+            const RowRender* rr =
+                lm.tableRow >= 0 &&
+                        lm.tableRow < static_cast<int>(t.rows.size())
+                    ? &t.rows[lm.tableRow]
+                    : nullptr;
+            if (rr && c < rr->byCol.size() &&
+                !rr->byCol[c].empty()) {
+                const std::size_t lh =
+                    static_cast<std::size_t>(
+                        std::max(1, m_measurer->lineHeight(LineStyle::Text)));
+                std::size_t f = std::max(0, yInLine - 2) / lh;
+                if (f >= rr->byCol[c].size()) f = rr->byCol[c].size() - 1;
+                const core::CellFragment& fr = rr->byCol[c][f];
+                // map fragment cp range back to span bytes via resolver
+                const auto rc = core::resolveTableCell(seg);
+                std::size_t b0 = rc.cpByte[std::min(
+                    fr.cpStart, rc.cpByte.size() - 1)];
+                std::size_t b1 = rc.cpByte[std::min(
+                    fr.cpStart + fr.cpCount, rc.cpByte.size() - 1)];
+                // include the fragment's consumed trailing space so clicks
+                // at the end of the line land after the last glyph.
+                if (b1 < seg.size() && seg[b1] == ' ') ++b1;
+                // include preceding break space if fragment skipped it
+                if (b0 > 0 && seg[b0 - 1] == ' ') --b0;
+                useSeg = seg.substr(b0, b1 - b0);
+                segByteBase = b0;
+            }
             const int local = px - x - 5;
-            std::size_t lo = 0, hi = codepointCount(seg);
+            std::size_t lo = 0, hi = codepointCount(useSeg);
             if (local <= 0) {
-                return lineBase + cell.start;
+                return lineBase + cell.start + segByteBase;
             }
             while (lo < hi) {
                 const std::size_t mid = (lo + hi + 1) / 2;
-                if (m_measurer->xOfCodepoint(seg, mid, LineStyle::Text) <=
+                if (m_measurer->xOfCodepoint(useSeg, mid, LineStyle::Text) <=
                     local) {
                     lo = mid;
                 } else {
                     hi = mid - 1;
                 }
             }
-            return lineBase + cell.start + byteOffsetOfCodepoint(seg, lo);
+            return lineBase + cell.start + segByteBase +
+                   byteOffsetOfCodepoint(useSeg, lo);
         }
         if (px < x + cw) {  // beyond last cell
             const std::size_t end =

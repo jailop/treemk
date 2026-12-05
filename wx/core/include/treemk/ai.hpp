@@ -21,8 +21,13 @@ struct Request {
     std::string bearerToken;  // "" = no Authorization header
 };
 
-// Fixed v1 system prompt (specs/ai.md §3); editable prompts land in S7.
+// System prompt (specs/ai.md §3): persona + mandatory ```result contract.
 std::string systemPrompt();
+// With a custom persona (settings ai/systemPrompt): custom text first; the
+// result-block contract is appended unless `custom` already references
+// ```result (then the caller's prompt is used verbatim). Empty custom =
+// default prompt.
+std::string systemPrompt(const std::string& custom);
 
 // instruction + optional document content (specs/ai.md §5).
 std::string userPrompt(const std::string& instruction,

@@ -129,3 +129,71 @@ TEST_CASE("tables: block parse incl. ragged rows") {
     CHECK_FALSE(parseTableBlock(doc, 0, nope));
     CHECK_FALSE(parseTableBlock(doc, 7, nope));
 }
+
+namespace {
+// 1 byte == 1 px fake measurer (ASCII test strings).
+int adv1x(const void*, const char* d, std::size_t n) {
+    (void)d;
+    return static_cast<int>(n);
+}
+treemk::core::CellMeasurer meas1x() { return {nullptr, &adv1x}; }
+}  // namespace
+
+TEST_CASE("tables: resolveTableCell builds cp->byte map with escape") {
+    // "a\|bc": resolved "abc" (3 cps); span bytes: a(0) \(1) |(2) b(3) c(4)
+    // Span "a\|bc": escape resolves to a literal '|' -> text "a|bc".
+    // Bytes: a(0) \(1) |(2) b(3) c(4).
+    auto r = treemk::core::resolveTableCell("a\\|bc");
+    CHECK(r.text == "a|bc");
+    REQUIRE(r.cpByte.size() == 5);  // 4 cps + sentinel
+    CHECK(r.cpByte[0] == 0);
+    CHECK(r.cpByte[1] == 1);
+    CHECK(r.cpByte[2] == 3);  // 'b' after the 2-byte escape
+    CHECK(r.cpByte[3] == 4);
+    CHECK(r.cpByte[4] == 5);  // sentinel == span size
+}
+
+TEST_CASE("tables: wrapResolvedCell word wrap") {
+    auto r = treemk::core::resolveTableCell("hello big world");
+    auto f = treemk::core::wrapResolvedCell(r, meas1x(), 5);
+    REQUIRE(f.size() == 3);
+    CHECK(f[0].text == "hello");
+    CHECK(f[0].cpStart == 0);
+    CHECK(f[0].cpCount == 5);
+    CHECK(f[1].text == "big");
+    CHECK(f[1].cpStart == 6);  // space at cp5 consumed as break
+    CHECK(f[2].text == "world");
+    CHECK(f[2].cpStart == 10);
+}
+
+TEST_CASE("tables: wrapResolvedCell hard-splits overlong word") {
+    auto r = treemk::core::resolveTableCell("abcdefgh");
+    auto f = treemk::core::wrapResolvedCell(r, meas1x(), 3);
+    REQUIRE(f.size() == 3);
+    CHECK(f[0].text == "abc");
+    CHECK(f[1].text == "def");
+    CHECK(f[2].text == "gh");
+    CHECK(f[2].cpStart == 6);
+}
+
+TEST_CASE("tables: wrapResolvedCell fits whole text in one fragment") {
+    auto r = treemk::core::resolveTableCell("short");
+    auto f = treemk::core::wrapResolvedCell(r, meas1x(), 100);
+    REQUIRE(f.size() == 1);
+    CHECK(f[0].text == "short");
+    // Trailing space is consumed, not kept.
+    auto r2 = treemk::core::resolveTableCell("two words ");
+    auto f2 = treemk::core::wrapResolvedCell(r2, meas1x(), 100);
+    REQUIRE(f2.size() == 1);
+    CHECK(f2[0].text == "two words");
+}
+
+TEST_CASE("tables: wrap with escape keeps byte map aligned") {
+    // resolved "a|b ccc"; escape means cp1 ('|') sits at byte 3.
+    auto r = treemk::core::resolveTableCell("a\\|b ccc");
+    CHECK(r.text == "a|b ccc");
+    auto f = treemk::core::wrapResolvedCell(r, meas1x(), 4);
+    REQUIRE(f.size() == 2);
+    CHECK(f[0].text == "a|b");
+    CHECK(r.cpByte[f[1].cpStart] == 5);  // 'c' byte offset in span
+}

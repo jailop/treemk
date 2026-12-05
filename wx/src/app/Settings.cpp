@@ -7,15 +7,18 @@
 namespace treemk::app {
 namespace K = treemk::core::settings;
 
-Settings::Settings() {
-    // File-based INI on every platform, matching the reference layout.
+wxString configDir() {
     // XDG location matching the Qt-era layout (~/.config/TreeMk); note
     // wxStandardPaths::GetUserConfigDir() returns $HOME here, so build it
     // explicitly.
     wxString base = wxGetenv("XDG_CONFIG_HOME")
                         ? wxString(wxGetenv("XDG_CONFIG_HOME"))
                         : wxGetHomeDir() + "/.config";
-    const wxString dir = base + "/TreeMk";
+    return base + "/TreeMk";
+}
+
+Settings::Settings() {
+    const wxString dir = configDir();
     m_config = std::make_unique<wxFileConfig>(
         "TreeMk", "TreeMk", dir + "/treemk.conf", dir + "/treemk.conf",
         0);

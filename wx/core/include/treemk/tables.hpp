@@ -52,4 +52,35 @@ struct TableBlock {
 bool parseTableBlock(std::string_view text, std::size_t headerLine,
                      TableBlock& out);
 
+// --- cell word-wrap (S8b) -------------------------------------------------
+// Resolved cell text + codepoint -> byte map. `cpByte[i]` is the byte offset
+// (0-based within `span`) of resolved codepoint i; cpByte.back() == span.size().
+// Escaped pipes ("\|") collapse to "|" and consume 2 span bytes.
+struct ResolvedCell {
+    std::string text;
+    std::vector<std::size_t> cpByte;
+};
+ResolvedCell resolveTableCell(std::string_view span);
+
+// Pixel advance of a UTF-8 byte range (toolkit seam, like ui::ITextMeasurer
+// but std-only so tables stay testable headless).
+struct CellMeasurer {
+    const void* ctx = nullptr;
+    int (*advance)(const void* ctx, const char* data, std::size_t bytes) =
+        nullptr;
+};
+
+// Greedy word wrap of resolved cell text to `maxWidthPx` pixels. Breaks at
+// spaces (break space consumed); words wider than the column are hard-split
+// at codepoint boundaries. Returns per-fragment text (own copy) plus its
+// codepoint range within `cell.text` (for caret mapping through cpByte).
+struct CellFragment {
+    std::string text;
+    std::size_t cpStart = 0;
+    std::size_t cpCount = 0;
+};
+std::vector<CellFragment> wrapResolvedCell(const ResolvedCell& cell,
+                                           const CellMeasurer& meas,
+                                           std::size_t maxWidthPx);
+
 }  // namespace treemk::core

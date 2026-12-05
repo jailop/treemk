@@ -43,6 +43,12 @@ constexpr Row kRows[] = {
     {L"Ctrl-G / Ctrl-Shift-F", L"Find next / previous"},
     {L"Ctrl-Shift-H", L"Search workspace"},
     {L"Ctrl-Shift-A", L"AI assistant"},
+    {L"Editing extras", L""},
+    {L"Ctrl-Shift-B", L"Break long lines at wrap column"},
+    {L"Ctrl-Shift-J", L"Join lines / paragraph"},
+    {L"Window", L""},
+    {L"F9", L"Toggle side panel"},
+    {L"F11", L"Toggle focus mode"},
 };
 }  // namespace
 

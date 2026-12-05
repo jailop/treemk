@@ -136,7 +136,11 @@ void AiDialog::ask() {
                       std::string(K::aiOpenaiTimeout),
                       K::defAiOpenaiTimeout);
                   return core::ai::openaiRequest(
-                      cfg, core::ai::systemPrompt(), user);
+                      cfg,
+                      core::ai::systemPrompt(m_ctx.settings().get(
+                          std::string(K::aiSystemPrompt),
+                          std::string_view{}).ToUTF8().data()),
+                      user);
               }()
             : [&] {
                   cfg.endpoint = m_ctx.settings().get(
@@ -152,7 +156,10 @@ void AiDialog::ask() {
                       K::defAiOllamaTimeout);
                   return core::ai::ollamaRequest(
                       cfg,
-                      core::ai::systemPrompt() + "\n\n" + user);
+                      core::ai::systemPrompt(m_ctx.settings().get(
+                                std::string(K::aiSystemPrompt),
+                                std::string_view{}).ToUTF8().data()) +
+                          "\n\n" + user);
               }();
 
     m_busy = true;

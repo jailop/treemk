@@ -9,6 +9,7 @@
 #include <wx/msgdlg.h>
 #include <wx/utils.h>
 
+#include "ui/FmReveal.hpp"
 #include "app/AppContext.hpp"
 #include "treemk/fuzzy.hpp"
 #include "treemk/fileutils.hpp"
@@ -147,6 +148,7 @@ void FileTreePanel::onContextMenu(wxTreeListEvent& event) {
         menu.Append(3, "Open with default app");
     }
     menu.Append(4, m_showHidden ? "Hide dotfiles" : "Show dotfiles");
+    menu.Append(5, "Reveal in File Manager");
 
     switch (m_tree->GetPopupMenuSelectionFromUser(menu,
                                                  wxGetMousePosition())) {
@@ -215,6 +217,11 @@ void FileTreePanel::onContextMenu(wxTreeListEvent& event) {
         case 4:
             m_showHidden = !m_showHidden;
             rebuildTree();
+            break;
+        case 5:
+            if (!treemk::ui::revealInFileManager(path)) {
+                wxMessageBox("Could not reveal in file manager", "TreeMk");
+            }
             break;
         default:
             break;

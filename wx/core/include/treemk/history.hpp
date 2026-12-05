@@ -34,6 +34,24 @@ public:
 
     std::size_t size() const { return m_items.size(); }
 
+    // Cursor-agnostic snapshot of the visited list (used by the history panel).
+    const std::vector<std::string>& items() const { return m_items; }
+    std::size_t cursor() const { return m_items.empty() ? 0 : m_cursor; }
+    // Item at an absolute list index, or nullopt if out of range.
+    std::optional<std::string> peekAt(std::size_t idx) const {
+        return idx < m_items.size() ? std::optional{m_items[idx]}
+                                    : std::nullopt;
+    }
+    // Move the cursor to an absolute index (history-panel jump). Returns the
+    // item, or nullopt if out of range (cursor unchanged).
+    std::optional<std::string> jumpTo(std::size_t idx) {
+        if (idx >= m_items.size()) {
+            return std::nullopt;
+        }
+        m_cursor = idx;
+        return m_items[m_cursor];
+    }
+
 private:
     std::vector<std::string> m_items;
     std::size_t m_cursor = 0;

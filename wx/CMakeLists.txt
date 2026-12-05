@@ -36,12 +36,15 @@ add_executable(treemk
   src/ui/tree/FileTreePanel.cpp
   src/ui/panels/OutlinePanel.cpp
   src/ui/panels/BacklinksPanel.cpp
+  src/ui/panels/HistoryPanel.cpp
   src/ui/dialogs/SettingsDialog.cpp
   src/ui/dialogs/FormulaDialog.cpp
   src/ui/dialogs/AiDialog.cpp
+  src/ui/dialogs/AiSettingsDialog.cpp
   src/ui/dialogs/HelpDialog.cpp
   src/ui/dialogs/ShortcutsDialog.cpp
   src/ui/net/HttpClient.cpp
+  src/ui/FmReveal.cpp
   src/ui/net/Proc.cpp
   src/ui/editor/MarkdownView.cpp
   src/ui/theme/ThemeTokens.cpp

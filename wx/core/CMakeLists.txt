@@ -13,8 +13,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 target_link_libraries(treemk_core PUBLIC PkgConfig::PCRE2)
 
-# core/ is toolkit-free: no wx, no Qt. CI greps sources for both; this target
-# also never links a GUI library.
+# core/ is toolkit-free: no wx, no Qt (gate: grep sources + this target
+# never links a GUI library).
 target_sources(treemk_core PRIVATE src/links.cpp)
 target_sources(treemk_core PRIVATE src/fuzzy.cpp)
 target_sources(treemk_core PRIVATE src/search.cpp)

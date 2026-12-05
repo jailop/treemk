@@ -148,6 +148,122 @@ std::vector<TableCell> tableCells(std::string_view line) {
     return out;
 }
 
+namespace {
+std::size_t utf8CellNext(std::string_view sv, std::size_t i) {
+    // Byte length of the codepoint starting at i (1..4; 1 for invalid).
+    const unsigned char c = static_cast<unsigned char>(sv[i]);
+    std::size_t n = 1;
+    if ((c & 0xE0) == 0xC0) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0) n = 4;
+    if (i + n > sv.size()) return 1;
+    return n;
+}
+}  // namespace
+
+ResolvedCell resolveTableCell(std::string_view span) {
+    ResolvedCell r;
+    std::size_t i = 0;
+    while (i < span.size()) {
+        r.cpByte.push_back(i);
+        if (span[i] == '\\' && i + 1 < span.size() && span[i + 1] == '|') {
+            r.text.push_back('|');
+            i += 2;
+            continue;
+        }
+        const std::size_t n = utf8CellNext(span, i);
+        r.text.append(span.substr(i, n));
+        i += n;
+    }
+    r.cpByte.push_back(span.size());  // sentinel: end of last codepoint
+    return r;
+}
+
+std::vector<CellFragment> wrapResolvedCell(const ResolvedCell& cell,
+                                           const CellMeasurer& meas,
+                                           std::size_t maxWidthPx) {
+    std::vector<CellFragment> frags;
+    const std::string_view t = cell.text;
+    std::size_t totalCps =
+        cell.cpByte.empty() ? 0 : cell.cpByte.size() - 1;
+    if (t.empty()) {
+        return frags;
+    }
+    if (maxWidthPx == 0 || !meas.advance) {
+        frags.push_back({std::string(t), 0, totalCps});
+        return frags;
+    }
+    // Byte map within the RESOLVED text t (spans differ from t's bytes
+    // wherever escapes collapsed; cpByte is only for callers' caret use).
+    std::vector<std::size_t> rb;
+    rb.reserve(totalCps + 1);
+    {
+        std::size_t k = 0;
+        while (k < t.size()) {
+            rb.push_back(k);
+            k += utf8CellNext(t, k);
+        }
+    }
+    if (rb.size() != totalCps) {  // cpByte said N cps, text says M
+        totalCps = rb.size();
+    }
+    rb.push_back(t.size());
+    auto byteOf = [&](std::size_t cp) { return rb[cp <= totalCps ? cp : totalCps]; };
+    auto isSpace = [&](std::size_t cp) {
+        return cp < totalCps && t[rb[cp]] == ' ';  // space is 1 byte
+    };
+    auto widthCp = [&](std::size_t from, std::size_t to) -> int {
+        if (to <= from) return 0;
+        return meas.advance(meas.ctx, t.data() + byteOf(from),
+                            byteOf(to) - byteOf(from));
+    };
+    auto push = [&](std::size_t a, std::size_t b) {  // cp range [a,b)
+        while (a < b && isSpace(a)) ++a;      // leading space
+        while (b > a && isSpace(b - 1)) --b;  // trailing space
+        if (b <= a) return;
+        frags.push_back({std::string(t.substr(byteOf(a), byteOf(b) -
+                                                  byteOf(a))),
+                         a, b - a});
+    };
+
+    std::size_t lineCp = 0;  // start of the fragment being filled
+    std::size_t i = 0;       // cursor
+    while (i < totalCps) {
+        if (isSpace(i)) {
+            ++i;  // break space: skipped; push() trims, no progress issue
+            continue;
+        }
+        std::size_t wEnd = i;  // end of this word (exclusive)
+        while (wEnd < totalCps && !isSpace(wEnd)) ++wEnd;
+        // Fragment + word width (inter-word space measured-in: 1px
+        // conservative over-estimate, trimmed by push()).
+        if (widthCp(lineCp, wEnd) <= static_cast<int>(maxWidthPx)) {
+            i = wEnd;
+            continue;
+        }
+        if (lineCp < i) {
+            push(lineCp, i);  // close current fragment
+            lineCp = i;
+            continue;
+        }
+        // Empty fragment and the bare word is too wide -> hard-split at
+        // the largest fitting prefix (always >= 1 cp: progress guaranteed).
+        std::size_t lo = 1, hi = wEnd - i;
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi + 1) / 2;
+            if (widthCp(i, i + mid) <= static_cast<int>(maxWidthPx))
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        push(i, i + lo);
+        i += lo;
+        lineCp = i;
+    }
+    push(lineCp, i);
+    return frags;
+}
+
 bool parseTableBlock(std::string_view text, std::size_t headerLine,
                      TableBlock& out) {
     // Line index (cheap scan; caller already knows headerLine).

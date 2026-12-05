@@ -11,6 +11,10 @@
 
 namespace treemk::app {
 
+// ~/.config/TreeMk (honours XDG_CONFIG_HOME) — matches the Qt-era layout and
+// is the rendezvous directory for single-instance file forwarding.
+wxString configDir();
+
 // wxFileConfig-backed typed settings store. File path matches the Qt-era
 // layout (~/.config/TreeMk/TreeMk.conf on Linux) so the S7 importer sees a
 // familiar INI; wx writes its own section format on Windows registry by

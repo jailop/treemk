@@ -25,6 +25,7 @@ namespace treemk::ui {
 class FileTreePanel;
 class OutlinePanel;
 class BacklinksPanel;
+class HistoryPanel;
 
 // S1 main window: AUI notebook of MarkdownView tabs, open/save/recent files,
 // session restore, external-change prompt, find bar.
@@ -61,6 +62,9 @@ private:
     void showFindBar();
     void hideFindBar();
     void runFind(bool backwards);
+    void doReplace(bool all);
+    void onToggleFocusMode(wxCommandEvent&);
+    void setFocusMode(bool on);
     void onRecent(wxCommandEvent&);
     void onOpenFolder(wxCommandEvent&);
     void onTreeOpen(wxCommandEvent&);
@@ -79,6 +83,8 @@ private:
     void buildBacklinkIndex();
     void refreshBacklinks();
     void onBacklinkActivate(wxCommandEvent&);
+    void refreshHistory();
+    void onHistoryActivate(wxCommandEvent&);
     void onExportHtml(wxCommandEvent&);
     void onExportPdf(wxCommandEvent&);
     void onExportDocx(wxCommandEvent&);
@@ -96,6 +102,10 @@ private:
     void restoreSession();
 
     void checkExternalChanges(wxTimerEvent& event);
+    // Single-instance forwarding (S8 P5): drain ~/.config/TreeMk/
+    // pending-open.txt written by secondary invocations (atomic rename
+    // first, so concurrent appenders never lose entries).
+    void consumePendingFiles();
 
     treemk::app::AppContext& m_ctx;
     wxAuiManager m_aui;
@@ -103,6 +113,7 @@ private:
     FileTreePanel* m_tree = nullptr;
     OutlinePanel* m_outline = nullptr;
     BacklinksPanel* m_backlinks = nullptr;
+    HistoryPanel* m_hist = nullptr;
     wxNotebook* m_side = nullptr;
     treemk::core::backlinks::BacklinkIndex m_backlinkIndex;
     wxFileHistory m_history;
@@ -113,11 +124,15 @@ private:
     wxTimer m_pollTimer;
     bool m_quitting = false;
     bool m_navigating = false;
+    int m_pendingSeq = 0;
+    bool m_focusMode = false;
+    bool m_sideShownBeforeFocus = false;
     bool m_exporting = false;  // guarded via shared_ptr in async callbacks
     int m_mermaidFilter = -1;  // -1 unknown, 0 no, 1 yes
     wxString m_lastFind;
     wxPanel* m_findBar = nullptr;
     wxTextCtrl* m_findEdit = nullptr;
+    wxTextCtrl* m_replaceEdit = nullptr;
     wxStaticText* m_findLabel = nullptr;
 };
 

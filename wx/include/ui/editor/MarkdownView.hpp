@@ -79,6 +79,20 @@ public:
         Refresh();
     }
 
+    // Line break/join (keys.md §10). breakLines hard-wraps lines longer
+    // than `columns` codepoints at the last space before the limit (Qt
+    // parity); joinLines joins selected lines with spaces, or with no
+    // selection merges paragraph continuation lines across single newlines.
+    void breakLines(int columns);
+    void joinLines();
+
+    // Replace against the active query (last setQuery pattern).
+    // replaceCurrent substitutes the match at/after the caret and advances
+    // the caret to the next match; replaceAll substitutes every match in one
+    // undo step. Both return the number of matches remaining after the edit.
+    std::size_t replaceCurrent(const wxString& replacement);
+    std::size_t replaceAll(const wxString& replacement);
+
 
 
     wxPoint caretPixelForTest() const { return caretPixel(); }
@@ -133,9 +147,16 @@ private:
     struct TableColumn {
         int width = 0;  // px, content + padding
     };
+    // One visual row of the table: per-column wrapped cell fragments
+    // (S8b word-wrap) + the pixel height the layout gives its line.
+    struct RowRender {
+        std::vector<std::vector<core::CellFragment>> byCol;
+        int height = 0;  // px; >= lineHeight(Text)
+    };
     struct RenderedTable {
         core::TableBlock block;
         std::vector<TableColumn> cols;
+        std::vector<RowRender> rows;  // parallel to block.rows
         int x0 = 0;       // left pixel of the table
         int totalWidth = 0;
     };
@@ -161,8 +182,11 @@ private:
     void computeTableGeometry(RenderedTable& t) const;
     int tableXForPos(const LineMetrics& lm, std::size_t line,
                      std::size_t byte) const;
+    // y (px) of the fragment row containing `byte`, relative to the line top.
+    int tableYForPos(const LineMetrics& lm, std::size_t line,
+                     std::size_t byte) const;
     std::size_t tablePosForX(const LineMetrics& lm, std::size_t line,
-                             int x) const;
+                             int x, int yInLine) const;
     int imageDisplayHeight(const wxString& path, int availWidth) const;
     LineStyle styleForLine(std::size_t line) const;
     int totalHeight() const;
@@ -193,9 +217,6 @@ private:
     void onTab(bool shift);
     bool moveListItem(bool down);
     void toggleTask();
-    std::size_t caretAfter(const std::string& inserted, std::size_t at) const {
-        return at + inserted.size();
-    }
     // tasks.md §2–§5
     void setTaskState(std::size_t line, std::size_t stateStart,
                       const std::string& newState);
@@ -226,7 +247,6 @@ private:
     void pollImages(wxTimerEvent& event);
     void requestImageLoad(const wxString& path);
     void requestPrerender(const Diagram& d);
-    void renderPending();
 
     void onScroll(wxScrollEvent& event);
     void onSetFocus(wxFocusEvent& event);
@@ -291,6 +311,7 @@ private:
     wxString m_path;
 
     std::vector<std::pair<std::size_t, std::size_t>> m_matches;
+    wxString m_query;  // last setQuery pattern (for replace)
 
     wxScrollBar* m_scrollBar = nullptr;
     wxTimer m_caretTimer;

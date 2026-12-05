@@ -81,3 +81,13 @@ TEST_CASE("ai: system prompt contains result-block contract (§3)") {
     CHECK(p.find("```result") != std::string::npos);
     CHECK(p.find("markdown") != std::string::npos);
 }
+
+TEST_CASE("ai: custom system prompt keeps result-block contract") {
+    CHECK(systemPrompt(std::string()) == systemPrompt());
+    const std::string c = systemPrompt("You are a terse poet.");
+    CHECK(c.find("You are a terse poet.") != std::string::npos);
+    CHECK(c.find("```result") != std::string::npos);  // contract appended
+    // Caller already including the contract: verbatim.
+    const std::string v = systemPrompt("Say hi in ```result blocks.");
+    CHECK(v == "Say hi in ```result blocks.");
+}

@@ -8,17 +8,22 @@
 #include <wx/filedlg.h>
 #include <wx/fswatcher.h>
 #include <filesystem>
+#include <cstdio>
+#include <unistd.h>
 #include <wx/regex.h>
 #include <wx/stdpaths.h>
 
 #include "app/AppContext.hpp"
+#include "app/Settings.hpp"
 #include "ui/tree/FileTreePanel.hpp"
 #include "treemk/datetime.hpp"
 #include "ui/net/Proc.hpp"
 #include "ui/panels/OutlinePanel.hpp"
 #include "ui/panels/BacklinksPanel.hpp"
+#include "ui/panels/HistoryPanel.hpp"
 #include "treemk/markdown.hpp"
 #include "ui/dialogs/AiDialog.hpp"
+#include "ui/dialogs/AiSettingsDialog.hpp"
 #include "ui/dialogs/FormulaDialog.hpp"
 #include "ui/dialogs/HelpDialog.hpp"
 #include "ui/dialogs/ShortcutsDialog.hpp"
@@ -27,6 +32,7 @@
 #include "treemk/prerender.hpp"
 #include "treemk/settings.hpp"
 #include "treemk/fileutils.hpp"
+#include "ui/FmReveal.hpp"
 #include "treemk/links.hpp"
 #include "treemk/search.hpp"
 #include "treemk/markdown.hpp"
@@ -62,6 +68,7 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     file->AppendSeparator();
     file->Append(wxID_OPEN + 10, "Open Folder...\tCtrl-Shift-O");
     file->Append(wxID_OPEN + 11, "Quick Open...\tCtrl-P");
+    file->Append(wxID_OPEN + 12, "Reveal in File Manager");
     file->AppendSeparator();
     m_history.UseMenu(file);
     m_history.AddFilesToMenu();
@@ -80,6 +87,9 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     edit->Append(wxID_PREFERENCES, "Find &Next\tCtrl-G");
     edit->AppendSeparator();
     edit->Append(wxID_FIND + 10, "Search in Workspace...\tCtrl-Shift-H");
+    edit->AppendSeparator();
+    edit->Append(wxID_PREFERENCES + 17, "Break Long Lines\tCtrl-Shift-B");
+    edit->Append(wxID_PREFERENCES + 18, "Join Lines\tCtrl-Shift-J");
     edit->Append(wxID_PREFERENCES + 10, "Settings...\tCtrl-Comma");
     wxMenu* insert = new wxMenu();
     insert->Append(wxID_PREFERENCES + 11, "Formula / Diagram...\tCtrl-M");
@@ -90,6 +100,7 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     bar->Append(edit, "&Edit");
     wxMenu* view = new wxMenu();
     view->Append(wxID_PREFERENCES + 2, "&Side Panel\tF9");
+    view->Append(wxID_PREFERENCES + 19, "Focus Mode\tF11");
     wxMenu* theme = new wxMenu();
     theme->AppendRadioItem(wxID_PREFERENCES + 3, "Theme: System");
     theme->AppendRadioItem(wxID_PREFERENCES + 4, "Theme: Light");
@@ -105,6 +116,7 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     bar->Append(exportM, "E&xport");
     wxMenu* tools = new wxMenu();
     tools->Append(wxID_PREFERENCES + 12, "AI Assistant...\tCtrl-Shift-A");
+    tools->Append(wxID_PREFERENCES + 20, "AI Providers & Prompts...");
     bar->Append(tools, "&Tools");
     wxMenu* help = new wxMenu();
     help->Append(wxID_HELP, "&Help\tF1");
@@ -120,7 +132,8 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
             wxAUI_NB_SCROLL_BUTTONS | wxAUI_NB_TAB_EXTERNAL_MOVE);
     g_book = m_notebook;
 
-    // One docked side panel hosting Workspace / Outline / Backlinks as tabs.
+    // One docked side panel hosting Workspace / Outline / Backlinks /
+    // History as tabs.
     m_side = new wxNotebook(this, wxID_ANY);
     m_tree = new FileTreePanel(m_side, m_ctx);
     m_tree->Bind(TREEMK_EVT_TREE_OPEN, &MainWindow::onTreeOpen, this);
@@ -129,9 +142,13 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     m_backlinks = new BacklinksPanel(m_side);
     m_backlinks->Bind(wxEVT_COMMAND_MENU_SELECTED,
                       &MainWindow::onBacklinkActivate, this);
+    m_hist = new HistoryPanel(m_side);
+    m_hist->Bind(wxEVT_COMMAND_MENU_SELECTED,
+                 &MainWindow::onHistoryActivate, this);
     m_side->AddPage(m_tree, "Workspace", false);
     m_side->AddPage(m_outline, "Outline", false);
     m_side->AddPage(m_backlinks, "Backlinks", false);
+    m_side->AddPage(m_hist, "History", false);
     m_aui.AddPane(m_notebook, wxAuiPaneInfo().CenterPane());
     m_aui.AddPane(m_side, wxAuiPaneInfo()
                              .Right()
@@ -152,10 +169,50 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     Bind(wxEVT_MENU, &MainWindow::onSaveAs, this, wxID_SAVEAS);
     Bind(wxEVT_MENU, &MainWindow::onQuit, this, wxID_EXIT);
     Bind(wxEVT_MENU, &MainWindow::onFind, this, wxID_FIND);
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) { showFindBar(); runFind(true); }, wxID_REPLACE);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+        showFindBar();
+        runFind(true);
+        if (m_replaceEdit) {
+            m_replaceEdit->SetFocus();
+        }
+    }, wxID_REPLACE);
     Bind(wxEVT_MENU, &MainWindow::onFindNext, this, wxID_PREFERENCES);
     Bind(wxEVT_MENU, &MainWindow::onSearchWorkspace, this, wxID_FIND + 10);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+        MarkdownView* view = active();
+        if (view && !view->filePath().empty()) {
+            if (!treemk::ui::revealInFileManager(view->filePath())) {
+                wxMessageBox("Could not reveal in file manager", "TreeMk");
+            }
+        }
+    }, wxID_OPEN + 12);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             MarkdownView* v = active();
+             if (!v) {
+                 return;
+             }
+             if (!m_ctx.settings().get(core::settings::lineBreakEnabled,
+                                       core::settings::defLineBreakEnabled)) {
+                 SetStatusText("Line breaking disabled "
+                               "(editor/lineBreakEnabled)", 2);
+                 return;
+             }
+             v->breakLines(m_ctx.settings().get(
+                 core::settings::lineBreakColumns,
+                 core::settings::defLineBreakColumns));
+         },
+         wxID_PREFERENCES + 17);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             if (MarkdownView* v = active()) {
+                 v->joinLines();
+             }
+         },
+         wxID_PREFERENCES + 18);
     Bind(wxEVT_MENU, &MainWindow::onToggleOutline, this, wxID_PREFERENCES + 2);
+    Bind(wxEVT_MENU, &MainWindow::onToggleFocusMode, this,
+         wxID_PREFERENCES + 19);
     Bind(wxEVT_MENU, &MainWindow::onSettings, this, wxID_PREFERENCES + 10);
     Bind(wxEVT_MENU,
          [this](wxCommandEvent&) {
@@ -187,6 +244,12 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
              dlg.ShowModal();
          },
          wxID_PREFERENCES + 12);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent&) {
+             AiSettingsDialog dlg(this, m_ctx);
+             dlg.ShowModal();
+         },
+         wxID_PREFERENCES + 20);
     Bind(wxEVT_MENU,
          [this](wxCommandEvent&) {
              const wxString fmt = m_ctx.settings().get(
@@ -316,6 +379,11 @@ MainWindow::MainWindow(treemk::app::AppContext& ctx)
     if (m_notebook->GetPageCount() == 0) {
         newTab();
     }
+    if (m_ctx.settings().get(core::settings::focusMode,
+                             core::settings::defFocusMode)) {
+        m_sideShownBeforeFocus = true;
+        setFocusMode(true);
+    }
     updateTitle();
 }
 
@@ -434,6 +502,7 @@ void MainWindow::pushHistory(MarkdownView* view, const wxString& path) {
         return;
     }
     m_nav[view->GetId()].push(path.ToUTF8().data());
+    refreshHistory();
 }
 
 bool MainWindow::openInActiveTab(const wxString& path) {
@@ -482,6 +551,7 @@ void MainWindow::navigate(bool backwards) {
         } else {
             hist.forward();
         }
+        refreshHistory();
     }
     m_navigating = false;
 }
@@ -609,6 +679,48 @@ void MainWindow::onToggleOutline(wxCommandEvent&) {
     m_aui.Update();
 }
 
+void MainWindow::onToggleFocusMode(wxCommandEvent&) {
+    setFocusMode(!m_focusMode);
+    m_ctx.settings().set(core::settings::focusMode, m_focusMode);
+}
+
+// Hide chrome (menu bar, status bar, side panels) so only the editor shows.
+// Remember whether the side pane was visible so exiting restores it.
+void MainWindow::setFocusMode(bool on) {
+    if (on == m_focusMode) {
+        return;
+    }
+    m_focusMode = on;
+    if (on) {
+        m_sideShownBeforeFocus =
+            m_side && m_aui.GetPane(m_side).IsShown();
+        if (wxMenuBar* mb = GetMenuBar()) {
+            mb->Show(false);
+        }
+        if (wxStatusBar* sb = GetStatusBar()) {
+            sb->Show(false);
+        }
+        if (m_side) {
+            m_aui.GetPane(m_side).Hide();
+        }
+        m_aui.Update();
+    } else {
+        if (wxMenuBar* mb = GetMenuBar()) {
+            mb->Show(true);
+        }
+        if (wxStatusBar* sb = GetStatusBar()) {
+            sb->Show(true);
+        }
+        if (m_side && m_sideShownBeforeFocus) {
+            m_aui.GetPane(m_side).Show();
+        }
+        m_aui.Update();
+    }
+    if (MarkdownView* v = active()) {
+        v->SetFocus();
+    }
+}
+
 void MainWindow::onTreeOpen(wxCommandEvent& event) {
     openFile(event.GetString());
 }
@@ -690,6 +802,57 @@ void MainWindow::onBacklinkActivate(wxCommandEvent& event) {
         return;
     }
     openFile(event.GetString());
+}
+
+void MainWindow::refreshHistory() {
+    if (!m_hist) {
+        return;
+    }
+    MarkdownView* view = active();
+    if (!view) {
+        m_hist->clear();
+        return;
+    }
+    auto it = m_nav.find(view->GetId());
+    if (it == m_nav.end()) {
+        m_hist->clear();
+        return;
+    }
+    m_hist->showFor(it->second);
+}
+
+// History-panel activation: jump the current tab's cursor to the chosen
+// absolute index and open that entry in place. Uses openInActiveTab + an
+// explicit cursor move (jumpTo) so forward entries past the cursor stay
+// reachable — unlike Back/Forward which step by one.
+void MainWindow::onHistoryActivate(wxCommandEvent& event) {
+    if (event.GetString().empty()) {
+        return;
+    }
+    MarkdownView* view = active();
+    if (!view) {
+        return;
+    }
+    auto it = m_nav.find(view->GetId());
+    if (it == m_nav.end()) {
+        return;
+    }
+    const std::size_t idx =
+        event.GetInt() < 0 ? 0 : static_cast<std::size_t>(event.GetInt());
+    if (!it->second.peekAt(idx).has_value()) {
+        return;
+    }
+    if (view->isModified() && !confirmDiscard(view)) {
+        refreshHistory();  // restore cursor marker after cancel
+        return;
+    }
+    m_navigating = true;
+    const bool ok = openInActiveTab(event.GetString());
+    m_navigating = false;
+    if (ok) {
+        it->second.jumpTo(idx);
+        refreshHistory();
+    }
 }
 
 bool MainWindow::mermaidFilterAvailable() {
@@ -927,6 +1090,18 @@ void MainWindow::onPageChanged(wxAuiNotebookEvent&) {
     updateTitle();
     refreshOutline();
     refreshBacklinks();
+    refreshHistory();
+    // Re-apply the live find query to the newly active tab so match
+    // highlighting does not go stale after a tab switch.
+    if (m_findBar && m_findBar->IsShown() && !m_lastFind.empty()) {
+        if (MarkdownView* view = active()) {
+            view->setQuery(m_lastFind);
+            if (m_findLabel) {
+                m_findLabel->SetLabel(wxString::Format(
+                    "%zu matches", view->matchCount()));
+            }
+        }
+    }
 }
 
 void MainWindow::onCloseBook(wxAuiNotebookEvent& event) {
@@ -938,6 +1113,7 @@ void MainWindow::onCloseBook(wxAuiNotebookEvent& event) {
     }
     m_externalMTime.erase(view->GetId());
     m_nav.erase(view->GetId());
+    refreshHistory();
 }
 
 bool MainWindow::confirmDiscard(MarkdownView* view) {
@@ -1078,11 +1254,36 @@ void MainWindow::showFindBar() {
                                   wxDefaultPosition, {32, -1});
         row->Add(prev, 0, wxALL, 2);
         row->Add(next, 0, wxALL, 2);
+        row->Add(new wxStaticText(m_findBar, wxID_ANY, "Replace: "), 0,
+                 wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
+        m_replaceEdit = new wxTextCtrl(m_findBar, wxID_ANY, "",
+                                       wxDefaultPosition, {200, -1},
+                                       wxTE_PROCESS_ENTER);
+        row->Add(m_replaceEdit, 0, wxALL, 4);
+        auto* repl = new wxButton(m_findBar, wxID_ANY, "One",
+                                  wxDefaultPosition, {40, -1});
+        auto* replAll = new wxButton(m_findBar, wxID_ANY, "All",
+                                     wxDefaultPosition, {40, -1});
+        row->Add(repl, 0, wxALL, 2);
+        row->Add(replAll, 0, wxALL, 2);
         m_findLabel = new wxStaticText(m_findBar, wxID_ANY, "");
         row->Add(m_findLabel, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
         m_findBar->SetSizer(row);
         prev->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runFind(true); });
         next->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runFind(false); });
+        repl->Bind(wxEVT_BUTTON,
+                   [this](wxCommandEvent&) { doReplace(false); });
+        replAll->Bind(wxEVT_BUTTON,
+                      [this](wxCommandEvent&) { doReplace(true); });
+        m_replaceEdit->Bind(wxEVT_TEXT_ENTER,
+                            [this](wxCommandEvent&) { doReplace(false); });
+        m_replaceEdit->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+            if (e.GetKeyCode() == WXK_ESCAPE) {
+                hideFindBar();
+            } else {
+                e.Skip();
+            }
+        });
         m_findEdit->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
             MarkdownView* view = active();
             if (!view) {
@@ -1120,6 +1321,26 @@ void MainWindow::hideFindBar() {
             view->clearSearch();
             view->SetFocus();
         }
+    }
+}
+
+void MainWindow::doReplace(bool all) {
+    MarkdownView* view = active();
+    if (!view || !m_findEdit) {
+        return;
+    }
+    // Ensure the current find term is the active query before replacing.
+    if (m_findEdit->GetValue() != m_lastFind) {
+        m_lastFind = m_findEdit->GetValue();
+        view->setQuery(m_lastFind);
+    }
+    const wxString rep = m_replaceEdit ? m_replaceEdit->GetValue()
+                                        : wxString();
+    const std::size_t remaining =
+        all ? view->replaceAll(rep) : view->replaceCurrent(rep);
+    if (m_findLabel) {
+        m_findLabel->SetLabel(
+            wxString::Format("%zu matches", remaining));
     }
 }
 
@@ -1266,7 +1487,57 @@ void MainWindow::restoreSession() {
 
 // ---------- external change poll ----------
 
+void MainWindow::consumePendingFiles() {
+    const wxString dir = treemk::app::configDir();
+    const wxString path = dir + "/pending-open.txt";
+    if (!wxFileName::FileExists(path)) {
+        return;
+    }
+    // Atomic-ish claim: rename before reading so a secondary appending
+    // concurrently recreates the original path instead of racing our read.
+    const wxString claim =
+        dir + "/pending-open." +
+        wxString::Format("%ld.%d", static_cast<long>(::getpid()),
+                         ++m_pendingSeq) +
+        ".processing";
+    if (rename(path.ToUTF8().data(), claim.ToUTF8().data()) != 0) {
+        return;  // lost race or vanished; next poll retries
+    }
+    bool bom = false;
+    std::string err;
+    auto content = treemk::core::readTextFile(claim.ToUTF8().data(), &bom,
+                                              &err);
+    if (content.has_value()) {
+        size_t pos = 0;
+        bool any = false;
+        while (pos < content->size()) {
+            size_t nl = content->find('\n', pos);
+            if (nl == std::string::npos) {
+                nl = content->size();
+            }
+            std::string line = content->substr(pos, nl - pos);
+            pos = nl + 1;
+            while (!line.empty() && (line.back() == '\r')) {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            openFile(wxString::FromUTF8(line));
+            any = true;
+        }
+        if (any) {
+            Raise();
+            RequestUserAttention(wxUSER_ATTENTION_INFO);
+            Show(true);
+            Iconize(false);
+        }
+    }
+    remove(claim.ToUTF8().data());
+}
+
 void MainWindow::checkExternalChanges(wxTimerEvent&) {
+    consumePendingFiles();
     for (size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
         MarkdownView* v = static_cast<MarkdownView*>(m_notebook->GetPage(i));
         if (!v || v->filePath().empty()) {

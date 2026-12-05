@@ -8,6 +8,7 @@
 #include <wx/stdpaths.h>
 #include <wx/filename.h>
 #include <wx/snglinst.h>
+#include <wx/file.h>
 #include <wx/wx.h>
 
 #include <wx/filename.h>
@@ -18,6 +19,33 @@
 #include "ui/window/MainWindow.hpp"
 
 namespace {
+
+// Rendezvous file the secondary instance appends to; MainWindow renames it
+// away atomically before processing (concurrent appenders then recreate it).
+wxString pendingFilesPath() {
+    return treemk::app::configDir() + "/pending-open.txt";
+}
+
+bool writePendingFiles(const wxArrayString& files) {
+    const wxString path = pendingFilesPath();
+    if (!wxFileName::DirExists(wxPathOnly(path)) &&
+        !wxFileName(wxPathOnly(path)).Mkdir(0700, wxPATH_MKDIR_FULL)) {
+        return false;
+    }
+    wxFile f;
+    if (!f.Open(path, wxFile::write_append)) {
+        return false;
+    }
+    for (const wxString& file : files) {
+        // NUL/newline-free paths only (pragmatic; markdown files).
+        if (file.find('\n') != wxString::npos) {
+            continue;
+        }
+        f.Write(file + "\n");
+    }
+    f.Close();
+    return true;
+}
 
 class TreeMkApp : public wxApp {
 public:
@@ -30,7 +58,15 @@ public:
         m_ipcLock.reset(new wxSingleInstanceChecker(
             "treemk-instance-lock"));
         if (m_ipcLock->IsAnotherRunning()) {
-            wxLogWarning("Another TreeMk instance is already running.");
+            // Forward files to the primary via a rendezvous file in the
+            // config dir (polled by MainWindow every 2s — simpler and more
+            // robust than wx IPC sockets, which need private API to
+            // subclass on wx 3.2). No files -> old warning-only behaviour.
+            if (!m_filesToOpen.empty() && writePendingFiles(m_filesToOpen)) {
+                return false;  // primary will open them; exit quietly
+            }
+            wxLogWarning("Another TreeMk instance is already running "
+                         "(files not forwarded).");
         }
         m_ctx.reset(new treemk::app::AppContext());
         if (m_importQt) {
